@@ -1258,12 +1258,45 @@ fn build_broker_command(app: &tauri::AppHandle) -> Result<Command, String> {
     Ok(command)
 }
 
+/// Read Antigravity 2.40+'s unified OAuth credential from Windows Credential Manager
+/// (`gemini:antigravity-unified`) without user prompts so closed-app quota refresh uses
+/// the active Hub account instead of a stale legacy IDE `state.vscdb`.
+#[cfg(windows)]
+fn read_antigravity_unified_token() -> Result<String, String> {
+    use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
+    let target: Vec<u16> = "gemini:antigravity-unified\0".encode_utf16().collect();
+    let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
+    let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) };
+    if ok == 0 || cred.is_null() {
+        return Ok(String::new());
+    }
+    let text = unsafe {
+        let len = (*cred).CredentialBlobSize as usize;
+        let ptr = (*cred).CredentialBlob;
+        let result = if ptr.is_null() || len == 0 {
+            String::new()
+        } else {
+            let bytes = std::slice::from_raw_parts(ptr, len);
+            String::from_utf8_lossy(bytes).trim_end_matches('\0').to_owned()
+        };
+        CredFree(cred as *const core::ffi::c_void);
+        result
+    };
+    Ok(text)
+}
+
+#[cfg(not(windows))]
+fn read_antigravity_unified_token() -> Result<String, String> {
+    Ok(String::new())
+}
+
 fn handle_native_frame(app: &tauri::AppHandle, frame: &Value, native_id: Value) -> Value {
     let value = frame["value"].as_str().unwrap_or("");
     let result = match frame["native"].as_str().unwrap_or("") {
         "mcp-supervisor" => serde_json::from_str::<Value>(value).map_err(|_| "Invalid supervisor handshake".to_string()).and_then(|info| { *app.state::<SupervisorControl>().0.lock().map_err(|_| "Supervisor unavailable")? = Some(info); Ok(Value::Null) }),
         "protect" => crypt(value, false).map(Value::String),
         "unprotect" => crypt(value, true).map(Value::String),
+        "antigravity-token" => read_antigravity_unified_token().map(Value::String),
         "notify" => app.notification().builder().title("AI Usage").body(value).show().map(|_| Value::Null).map_err(|e| e.to_string()),
         "open-url" => app.opener().open_url(value, None::<&str>).map(|_| Value::Null).map_err(|e| e.to_string()),
         "launch-terminal" => {

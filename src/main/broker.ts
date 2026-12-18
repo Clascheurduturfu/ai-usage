@@ -60,7 +60,7 @@ const ready = manager.start().catch(error => {
   manager.log(managerError); event('data:updated')
   send({ event: 'backend:error', data: managerError })
 })
-const quota = offline ? null : startQuotaService(db, APP_VERSION, () => event('data:updated'), savedOpenRouterKey)
+const quota = offline ? null : startQuotaService(db, APP_VERSION, () => event('data:updated'), savedOpenRouterKey, () => native('antigravity-token', '').catch(() => undefined))
 function validateFilter(filter: any): void { if (!filter || ![1, 7, 30, 90].includes(filter.days) || (filter.provider && !PROVIDER_IDS.includes(filter.provider))) throw new Error('Invalid usage filter') }
 async function dispatch(method: string, params: any): Promise<any> {
   switch (method) {

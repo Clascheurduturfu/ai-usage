@@ -228,6 +228,82 @@ describe('Antigravity 2.x conversation databases', () => {
       expect((db.prepare("SELECT COUNT(*) n FROM usage_events WHERE provider = 'antigravity'").get() as any).n).toBe(3)
     } finally { db.close() }
   })
+
+  it('rolls subagents, swarm workers, and nested subagents into their root conversation thread', async () => {
+    const { root, dbPath, settings } = workspace()
+    const summaries = new Database(path.join(root, 'conversation_summaries.db'))
+    summaries.exec(`CREATE TABLE conversation_summaries (
+      conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT "", step_count integer NOT NULL DEFAULT 0,
+      workspace_uris text NOT NULL DEFAULT "", agent_name text NOT NULL DEFAULT "",
+      parent_conversation_id text NOT NULL DEFAULT "", nesting_depth integer NOT NULL DEFAULT 0
+    ); CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID;`)
+    const insertSummary = summaries.prepare(
+      'INSERT INTO conversation_summaries (conversation_id, title, step_count, workspace_uris, agent_name, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )
+    const ws = JSON.stringify(['file:///c%3A/Users/example/Documents/GitHub/chat%20gpt%20rust'])
+    insertSummary.run('root-1', 'Swarm parent', 20, ws, '', '', 0)
+    insertSummary.run('swarm-worker-1', '', 40, ws, 'tools-builder', 'root-1', 1)
+    // Nested depth-2 helper spawned by swarm-worker-1, with empty workspace_uris (inherits root project).
+    insertSummary.run('nested-sub-2', '', 15, '[]', 'reviewer', 'swarm-worker-1', 2)
+    summaries.close()
+
+    // Also test brain/<parent>/.system_generated/subagents/<child>.json fallback before summary flush.
+    const brainSubDir = path.join(root, 'brain', 'root-1', '.system_generated', 'subagents')
+    fs.mkdirSync(brainSubDir, { recursive: true })
+    fs.writeFileSync(path.join(brainSubDir, 'brain-child-3.json'), JSON.stringify({ conversationId: 'brain-child-3' }))
+
+    seedConversation(root, 'root-1', [{ steps: [0], input: 1000, thinking: 100, response: 200, cache: 5000, model: 'gemini-4-neon' }], [1794774300])
+    seedConversation(root, 'swarm-worker-1', [{ steps: [0], input: 2000, thinking: 200, response: 300, cache: 9000, model: 'gemini-4-neon' }], [1794774310])
+    seedConversation(root, 'nested-sub-2', [{ steps: [0], input: 500, thinking: 50, response: 50, cache: 1000, model: 'gemini-4-hydrogen' }], [1794774320])
+    seedConversation(root, 'brain-child-3', [{ steps: [0], input: 400, thinking: 0, response: 100, cache: 0, model: 'gemini-4-hydrogen' }], [1794774330])
+
+    const db = openDb(dbPath)
+    try {
+      const scan = antigravityAdapter.scan(settings, db)
+      expect(scan.errors).toEqual([])
+      expect(scan.eventsAdded).toBe(4)
+
+      const rows = db.prepare("SELECT id, session_id, project, meta FROM usage_events WHERE provider = 'antigravity' ORDER BY ts").all() as any[]
+      expect(rows).toHaveLength(4)
+      // Every thread rolls up under the single root conversation ID & root project.
+      expect(rows.every(r => r.session_id === 'root-1')).toBe(true)
+      expect(rows.every(r => r.project === 'c:/Users/example/Documents/GitHub/chat gpt rust')).toBe(true)
+      expect(JSON.parse(rows[0].meta).sidechain).toBeUndefined()
+      expect(JSON.parse(rows[1].meta)).toMatchObject({ sidechain: true, subagent: 'tools-builder', subagentId: 'swarm-worker-1' })
+      expect(JSON.parse(rows[2].meta)).toMatchObject({ sidechain: true, subagent: 'reviewer', subagentId: 'nested-sub-2' })
+      expect(JSON.parse(rows[3].meta)).toMatchObject({ sidechain: true, subagentId: 'brain-child-3' })
+
+      const { getHistory } = await import('../src/main/queries')
+      const { DEFAULT_SETTINGS } = await import('../src/main/settings')
+      const history = getHistory(db, DEFAULT_SETTINGS, { days: 90, provider: 'antigravity' }, 1794774400_000)
+      expect(history.total).toBe(1)
+      expect(history.sessions[0].id).toBe('root-1')
+      // Total tokens = (1000+300+5000) + (2000+500+9000) + (500+100+1000) + (400+100) = 6300 + 11500 + 1600 + 500 = 19900
+      expect(history.sessions[0].tokens).toBe(19900)
+      expect(history.sessions[0].subagentTokens).toBe(13600)
+    } finally { db.close() }
+  })
+
+  it('heals session attribution automatically if a parent link appears on a later scan', () => {
+    const { root, dbPath, settings } = workspace()
+    seedConversation(root, 'late-root', [{ steps: [0], input: 100, thinking: 0, response: 50, cache: 0, model: 'gemini-4-neon' }], [1794774300])
+    seedConversation(root, 'late-child', [{ steps: [0], input: 200, thinking: 0, response: 50, cache: 0, model: 'gemini-4-neon' }], [1794774310])
+    const db = openDb(dbPath)
+    try {
+      antigravityAdapter.scan(settings, db)
+      const before = db.prepare("SELECT DISTINCT session_id FROM usage_events WHERE provider = 'antigravity' ORDER BY session_id").all() as Array<{ session_id: string }>
+      expect(before.map(r => r.session_id)).toEqual(['late-child', 'late-root'])
+
+      // Now Antigravity writes the parent link without touching late-child.db.
+      const subDir = path.join(root, 'brain', 'late-root', '.system_generated', 'subagents')
+      fs.mkdirSync(subDir, { recursive: true })
+      fs.writeFileSync(path.join(subDir, 'late-child.json'), JSON.stringify({ conversationId: 'late-child' }))
+
+      antigravityAdapter.scan(settings, db)
+      const after = db.prepare("SELECT DISTINCT session_id FROM usage_events WHERE provider = 'antigravity'").all() as Array<{ session_id: string }>
+      expect(after.map(r => r.session_id)).toEqual(['late-root'])
+    } finally { db.close() }
+  })
 })
 
 describe('Antigravity model names', () => {

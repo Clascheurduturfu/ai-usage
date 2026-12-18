@@ -10,8 +10,10 @@ import {
   geminiWindowsFromHosts,
   findAntigravityClientSecret,
   geminiBucketsFromModels,
+  parseUnifiedOauthToken,
   resetClientSecretCache
 } from '../src/main/antigravity-quota'
+import { discoverDaemonHubs } from '../src/main/antigravity-rpc'
 import { fetchOpenRouterQuota, findOpenRouterKey, verifyOpenRouterKey } from '../src/main/openrouter-quota'
 import { claudeCli, fetchClaudeQuota, renewClaudeSignIn, resetClaudeRenewal } from '../src/main/claude-quota'
 import { buildSyncSnapshot } from '../src/main/quota'
@@ -300,9 +302,12 @@ describe('Gemini limits while Antigravity is closed', () => {
     }
   })
 
-  it('places a lone answer by how soon it resets', () => {
+  it('places a lone answer by how soon it resets and never mislabels duplicate 5-hour resets as weekly', () => {
     expect(geminiWindowsFromHosts([fiveHour], now).map(b => b.window)).toEqual(['5h'])
     expect(geminiWindowsFromHosts([weekly], now).map(b => b.window)).toEqual(['weekly'])
+    // Both hosts returning ~5h resets must collapse to a single 5h window (not fabricate a weekly one).
+    const fiveHourB = [{ modelId: 'gemini-4-neon', remainingFraction: 0.5, resetTime: '2026-11-17T19:12:00Z' }]
+    expect(geminiWindowsFromHosts([fiveHour, fiveHourB], now).map(b => [b.window, b.remainingFraction])).toEqual([['5h', 0.5]])
     expect(geminiWindowsFromHosts([[{ modelId: 'claude-opus-5-5-high', remainingFraction: 1, resetTime: '2026-11-17T19:00:00Z' }]], now)).toEqual([])
   })
 
@@ -366,5 +371,40 @@ describe('geminiBucketsFromModels', () => {
 
   it('includes installed Antigravity language_server binary candidates', () => {
     expect(antigravityBinaryCandidates().some((p) => p.includes('language_server'))).toBe(true)
+  })
+
+  it('parses Antigravity unified OAuth token JSON with trailing NUL bytes', () => {
+    expect(parseUnifiedOauthToken('{"token":{"access_token":"ya29.abc","refresh_token":"1//def","expiry":"2026-12-18T20:00:00Z"}}\0\0')).toEqual({
+      access_token: 'ya29.abc',
+      refresh_token: '1//def',
+      expiry: '2026-12-18T20:00:00Z'
+    })
+    expect(parseUnifiedOauthToken('')).toBeNull()
+  })
+
+  it('discovers the newest live Antigravity daemon hub and skips dead PIDs', async () => {
+    const dir = tmp()
+    const oldFile = path.join(dir, 'hub_50001.json')
+    const deadFile = path.join(dir, 'hub_50002.json')
+    const liveFile = path.join(dir, 'hub_50003.json')
+    fs.writeFileSync(oldFile, JSON.stringify({ pid: 1001, httpPort: 50001, csrfToken: 'old-csrf' }))
+    fs.writeFileSync(deadFile, JSON.stringify({ pid: 9999, httpPort: 50002, csrfToken: 'dead-csrf' }))
+    fs.writeFileSync(liveFile, JSON.stringify({ pid: 2002, httpPort: 50003, csrfToken: 'live-csrf' }))
+    const baseTime = Date.now() / 1000
+    fs.utimesSync(oldFile, baseTime - 30, baseTime - 30)
+    fs.utimesSync(liveFile, baseTime - 10, baseTime - 10)
+    fs.utimesSync(deadFile, baseTime - 1, baseTime - 1)
+
+    const probed: Array<[string, number[]]> = []
+    const found = await discoverDaemonHubs(
+      dir,
+      pid => pid === 1001 || pid === 2002,
+      async (csrf, ports) => {
+        probed.push([csrf, ports])
+        return { port: ports[0], csrf, checkedAt: Date.now() }
+      }
+    )
+    expect(probed).toEqual([['live-csrf', [50003]]])
+    expect(found).toMatchObject({ port: 50003, csrf: 'live-csrf' })
   })
 })

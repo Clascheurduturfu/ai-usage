@@ -20,18 +20,26 @@ import { antigravityRpc } from './antigravity-rpc'
  *    the Antigravity CLI itself uses, read-only.
  */
 
-const CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com'
+const IDE_CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com'
+const HUB_CLIENT_ID = '884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com'
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const CLOUDCODE_BASE = 'https://daily-cloudcode-pa.googleapis.com'
 // Google answers per-model quota from both hosts, one per Gemini window (see geminiWindowsFromHosts).
 const CLOUDCODE_HOSTS = ['https://daily-cloudcode-pa.googleapis.com', 'https://cloudcode-pa.googleapis.com']
 const SECRET_REGEX = /GOCSPX-[A-Za-z0-9_-]{28}/g
 
+function hubUserAgent(): string {
+  const osType = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux'
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+  return `antigravity/hub/2.41.0 (os_type=${osType}; arch=${arch}; aidev_client; auth_method=consumer)`
+}
+
 export function antigravityBinaryCandidates(): string[] {
   if (process.platform === 'darwin') {
     const roots = ['/Applications', path.join(os.homedir(), 'Applications')]
     return [
       ...roots.flatMap((root) => ['Antigravity.app', 'Antigravity IDE.app'].map((name) => path.join(root, name, 'Contents', 'Resources', 'bin', 'language_server'))),
+      path.join(os.homedir(), '.gemini', 'bin', 'agy'),
       path.join(os.homedir(), '.local', 'bin', 'agy')
     ]
   }
@@ -45,6 +53,7 @@ export function antigravityBinaryCandidates(): string[] {
       '/opt/antigravity/resources/bin/language_server',
       '/opt/Antigravity/resources/bin/language_server',
       path.join(home, '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server'),
+      path.join(home, '.gemini', 'bin', 'agy'),
       path.join(home, '.local', 'bin', 'agy'),
       ...pathAgy
     ]
@@ -55,6 +64,7 @@ export function antigravityBinaryCandidates(): string[] {
     path.join(localAppData, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe'),
     path.join(localAppData, 'Programs', 'Antigravity IDE', 'resources', 'bin', 'language_server.exe'),
     path.join(programFiles, 'Antigravity', 'resources', 'bin', 'language_server.exe'),
+    path.join(os.homedir(), '.gemini', 'bin', 'agy.exe'),
     path.join(localAppData, 'agy', 'bin', 'agy.exe')
   ]
 }
@@ -174,10 +184,28 @@ let cachedClientSecret: string | null | undefined
 let cachedSecretCandidates: string[] = []
 let verifiedClientSecret: string | null = null
 
-function standaloneToken(): { access_token?: string; refresh_token?: string; expiry?: string } | null {
+interface UnifiedOauthToken {
+  access_token?: string
+  refresh_token?: string
+  expiry?: string
+}
+
+export function parseUnifiedOauthToken(raw: string | null | undefined): UnifiedOauthToken | null {
+  if (!raw) return null
   try {
-    const data = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.gemini', 'jetski-standalone-oauth-token'), 'utf8'))
-    return data.token && typeof data.token === 'object' ? data.token : null
+    const data = JSON.parse(raw.replace(/\0+$/, '').trim())
+    const token = data?.token && typeof data.token === 'object' ? data.token : data
+    if (!token || typeof token !== 'object') return null
+    const access = typeof token.access_token === 'string' && token.access_token ? token.access_token : undefined
+    const refresh = typeof token.refresh_token === 'string' && token.refresh_token ? token.refresh_token : undefined
+    const expiry = typeof token.expiry === 'string' && token.expiry ? token.expiry : undefined
+    return access || refresh ? { access_token: access, refresh_token: refresh, expiry } : null
+  } catch { return null }
+}
+
+function standaloneToken(): UnifiedOauthToken | null {
+  try {
+    return parseUnifiedOauthToken(fs.readFileSync(path.join(os.homedir(), '.gemini', 'jetski-standalone-oauth-token'), 'utf8'))
   } catch { return null }
 }
 
@@ -238,9 +266,9 @@ export function resetClientSecretCache(): void {
   verifiedClientSecret = null
 }
 
-async function refreshAccessToken(refreshToken: string, clientSecret: string): Promise<string> {
+async function refreshAccessToken(refreshToken: string, clientId: string, clientSecret: string): Promise<string> {
   const body = new URLSearchParams({
-    client_id: CLIENT_ID,
+    client_id: clientId,
     client_secret: clientSecret,
     refresh_token: refreshToken,
     grant_type: 'refresh_token'
@@ -350,17 +378,23 @@ export function geminiWindowsFromHosts(hosts: ModelQuotaEntry[][], now = Date.no
   const summaries = hosts.flatMap(entries => {
     const gemini = entries.filter(e => /gemini/i.test(e.modelId ?? '') && !!e.resetTime && Number.isFinite(Date.parse(e.resetTime)))
     // Prefer the models Antigravity groups under "Gemini Models"; other Gemini models can carry their own limits.
-    const grouped = gemini.filter(e => /gemini-4-hydrogen|gemini-3\.8-flash/i.test(e.modelId!))
+    const grouped = gemini.filter(e => /gemini-4-(?:neon|carbon|hydrogen)|gemini-helium|gemini-3\.8-flash/i.test(e.modelId!))
     const list = grouped.length ? grouped : gemini
     if (!list.length) return []
     const remaining = Math.min(...list.map(e => modelRemaining(e.remainingFraction, e.resetTime) ?? 1))
     return [{ remaining: Math.max(0, Math.min(1, remaining)), reset: Math.min(...list.map(e => Date.parse(e.resetTime!))) }]
-  }).sort((a, b) => a.reset - b.reset)
+  })
   if (!summaries.length) return []
-  const windows: Array<['weekly' | '5h', { remaining: number; reset: number }]> = summaries.length >= 2
-    ? [['weekly', summaries[summaries.length - 1]], ['5h', summaries[0]]]
-    : [[summaries[0].reset - now <= FIVE_HOURS + 30 * 60_000 ? '5h' : 'weekly', summaries[0]]]
-  return windows.map(([window, w]) => ({
+  const byWindow = new Map<'weekly' | '5h', { remaining: number; reset: number }>()
+  for (const s of summaries) {
+    const key: 'weekly' | '5h' = s.reset - now <= FIVE_HOURS + 30 * 60_000 ? '5h' : 'weekly'
+    const existing = byWindow.get(key)
+    if (!existing) byWindow.set(key, s)
+    else byWindow.set(key, { remaining: Math.min(existing.remaining, s.remaining), reset: Math.min(existing.reset, s.reset) })
+  }
+  const ordered: Array<['weekly' | '5h', { remaining: number; reset: number }]> = (['weekly', '5h'] as const)
+    .flatMap(key => { const w = byWindow.get(key); return w ? [[key, w] as ['weekly' | '5h', { remaining: number; reset: number }]] : [] })
+  return ordered.map(([window, w]) => ({
     id: `gemini-${window}`, group: 'Gemini Models', label: GEMINI_WINDOWS[window], window,
     remainingFraction: w.remaining, resetTime: w.reset, description: 'Reported by Google per model while Antigravity is closed'
   }))
@@ -394,7 +428,8 @@ async function cloudcodePost<T>(endpoint: string, accessToken: string, payload: 
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
-      'User-Agent': 'antigravity'
+      'User-Agent': hubUserAgent(),
+      'X-Aicode-Account-Track': 'consumer'
     },
     body: JSON.stringify(payload)
   })
@@ -407,13 +442,15 @@ async function cloudcodePost<T>(endpoint: string, accessToken: string, payload: 
  * back to the IDE's storage (the IDE refreshes its own tokens independently).
  * `clientSecret` may be injected so callers can cache it across restarts.
  */
-export async function fetchAntigravityQuota(clientSecret?: string): Promise<AntigravityQuotaDTO | null> {
+export async function fetchAntigravityQuota(
+  clientSecret?: string,
+  readUnifiedToken?: () => Promise<string | null | undefined>
+): Promise<AntigravityQuotaDTO | null> {
   const base = { fetchedAt: Date.now(), availablePromptCredits: null, monthlyPromptCredits: null, buckets: [] }
   try {
     {
-      // The running client refreshes its own OAuth session (macOS and Windows; returns nothing when
-      // Antigravity is closed, and the cloud path below takes over). Reading its model
-      // quotas avoids pairing a standalone refresh token with an IDE client ID.
+      // The running Antigravity Hub / client refreshes its own OAuth session (Windows, macOS and
+      // Linux; returns nothing when Antigravity is closed, and the cloud path below takes over).
       const [response, quota] = await Promise.all([antigravityRpc('GetUserStatus'), antigravityRpc('RetrieveUserQuotaSummary')])
       const user = response?.userStatus
       const grouped: AntigravityQuotaDTO['buckets'] = (quota?.response?.groups ?? []).flatMap((group: any) => (group.buckets ?? []).flatMap((bucket: any) => {
@@ -442,46 +479,87 @@ export async function fetchAntigravityQuota(clientSecret?: string): Promise<Anti
         if (buckets.length) return { ...base, source: 'antigravity', fetchedAt: Date.now(), plan: user.userTier?.name ?? user.planStatus?.planInfo?.planName ?? 'unknown', buckets }
       }
     }
-    const standalone = standaloneToken(), file = stateDbPath()
-    const posix = process.platform === 'darwin' || process.platform === 'linux'
-    const refreshToken = posix && standalone?.refresh_token ? standalone.refresh_token : extractAntigravityRefreshToken(file) ?? standalone?.refresh_token
+
+    // Closed-app cloud path: prefer the modern unified/hub OAuth credential (Windows Credential
+    // Manager `gemini:antigravity-unified` or `~/.gemini/jetski-standalone-oauth-token`) over
+    // legacy IDE `state.vscdb`, which can hold an older switched-out account.
+    const unified = parseUnifiedOauthToken(await readUnifiedToken?.().catch(() => undefined)) ?? standaloneToken()
+    const file = stateDbPath()
+    const legacyRefresh = extractAntigravityRefreshToken(file)
+    const legacyAccess = extractAntigravityAccessToken(file)
     const metadata = {
       metadata: { ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' }
     }
-    let accessToken = posix ? standalone?.access_token ?? extractAntigravityAccessToken(file) : undefined
-    let load: CloudCodeResp | undefined
-    if (accessToken) {
-      try { load = await cloudcodePost<CloudCodeResp>('loadCodeAssist', accessToken, metadata) }
-      catch (error) { if (!(error as Error).message.endsWith('HTTP 401')) throw error }
+
+    const tokenSources: Array<{ accessToken?: string; refreshToken?: string; clientIds: string[] }> = []
+    if (unified?.access_token || unified?.refresh_token) {
+      const exp = unified.expiry ? Date.parse(unified.expiry) : Number.NaN
+      const freshAccess = unified.access_token && (!Number.isFinite(exp) || exp > Date.now() + 60_000) ? unified.access_token : undefined
+      tokenSources.push({ accessToken: freshAccess, refreshToken: unified.refresh_token, clientIds: [HUB_CLIENT_ID, IDE_CLIENT_ID] })
     }
-    if (!load) {
-      if (!refreshToken) throw new Error('Sign in to Antigravity on this machine. No supported OAuth state was found.')
+    if (legacyAccess || legacyRefresh) {
+      tokenSources.push({ accessToken: legacyAccess ?? undefined, refreshToken: legacyRefresh ?? undefined, clientIds: [IDE_CLIENT_ID, HUB_CLIENT_ID] })
+    }
+
+    let accessToken: string | undefined
+    let load: CloudCodeResp | undefined
+    let lastError: Error | undefined
+
+    for (const source of tokenSources) {
+      if (source.accessToken) {
+        try {
+          load = await cloudcodePost<CloudCodeResp>('loadCodeAssist', source.accessToken, metadata)
+          accessToken = source.accessToken
+          break
+        } catch (error) {
+          lastError = error as Error
+          if (!lastError.message.endsWith('HTTP 401')) throw error
+        }
+      }
+      if (!source.refreshToken) continue
       const initialSecret = clientSecret ?? findAntigravityClientSecret()
-      if (!initialSecret) throw new Error('Antigravity OAuth client metadata was not found in the installed app. Open or update Antigravity, then refresh.')
+      if (!initialSecret) {
+        lastError = new Error('Antigravity OAuth client metadata was not found in the installed app. Open or update Antigravity, then refresh.')
+        continue
+      }
       let refreshError: Error | undefined
-      const tryCandidates = async (candidates: string[]): Promise<boolean> => {
-        for (const candidate of candidates) {
-          try {
-            accessToken = await refreshAccessToken(refreshToken, candidate)
-            verifiedClientSecret = candidate
-            refreshError = undefined
-            return true
-          } catch (error) {
-            refreshError = error as Error
-            if (!refreshError.message.endsWith('HTTP 400') && !refreshError.message.endsWith('HTTP 401')) throw error
+      const tryPairs = async (secrets: string[]): Promise<boolean> => {
+        for (const cid of source.clientIds) {
+          for (const candidate of secrets) {
+            try {
+              accessToken = await refreshAccessToken(source.refreshToken!, cid, candidate)
+              verifiedClientSecret = candidate
+              refreshError = undefined
+              return true
+            } catch (error) {
+              refreshError = error as Error
+              if (!refreshError.message.endsWith('HTTP 400') && !refreshError.message.endsWith('HTTP 401')) throw error
+            }
           }
         }
         return false
       }
-      // Try injected/cached secret first; on rejection scan installed binary so all embedded GOCSPX candidates are tried.
       const tried = [...new Set([initialSecret, ...cachedSecretCandidates])]
-      if (!await tryCandidates(tried)) {
+      if (!await tryPairs(tried)) {
         findAntigravityClientSecret()
         const remaining = cachedSecretCandidates.filter((c) => !tried.includes(c))
-        if (remaining.length) await tryCandidates(remaining)
+        if (remaining.length) await tryPairs(remaining)
       }
-      if (refreshError) throw refreshError
-      load = await cloudcodePost<CloudCodeResp>('loadCodeAssist', accessToken!, metadata)
+      if (refreshError || !accessToken) {
+        lastError = refreshError ?? new Error('Unable to refresh Antigravity OAuth session.')
+        continue
+      }
+      load = await cloudcodePost<CloudCodeResp>('loadCodeAssist', accessToken, metadata)
+      break
+    }
+
+    if (!load) {
+      if (lastError) throw lastError
+      const installed = antigravityBinaryCandidates().some((candidate) => fs.existsSync(candidate))
+      if (process.platform === 'darwin' && installed) {
+        throw new Error('Open Antigravity to refresh live quota.')
+      }
+      throw new Error('Sign in to Antigravity on this machine. No supported OAuth state was found.')
     }
 
     const plan =
@@ -503,15 +581,20 @@ export async function fetchAntigravityQuota(clientSecret?: string): Promise<Anti
 
     const summary = summaryResult.status === 'fulfilled' ? summaryResult.value : null
     const summaryBuckets: AntigravityQuotaDTO['buckets'] = (summary?.groups ?? []).flatMap((g) =>
-      (g.buckets ?? []).map((b) => ({
-        id: b.bucketId ?? '',
-        group: g.displayName ?? 'Quota',
-        label: b.displayName ?? b.bucketId ?? '',
-        window: b.window ?? '',
-        remainingFraction: b.remainingFraction ?? 0,
-        resetTime: b.resetTime ? Date.parse(b.resetTime) : null,
-        description: b.description ?? null
-      }))
+      (g.buckets ?? []).flatMap((b) => {
+        const remaining = modelRemaining(b.remainingFraction, b.resetTime)
+        if (remaining === null) return []
+        const reset = b.resetTime ? Date.parse(b.resetTime) : Number.NaN
+        return [{
+          id: b.bucketId ?? '',
+          group: g.displayName ?? 'Quota',
+          label: b.displayName ?? b.bucketId ?? '',
+          window: b.window ?? '',
+          remainingFraction: Math.max(0, Math.min(1, remaining)),
+          resetTime: Number.isFinite(reset) ? reset : null,
+          description: b.description ?? null
+        }]
+      })
     )
     const modelEntries: RawModelQuota[] = modelsResult.status === 'fulfilled'
       ? Object.entries(modelsResult.value.models ?? {}).map(([id, info]) => ({

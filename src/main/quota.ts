@@ -433,7 +433,9 @@ export function startQuotaService(
   appVersion: string,
   onChanged: () => void,
   /** The OpenRouter key saved in AI Usage's vault, if any. */
-  openRouterKey?: () => Promise<string | undefined>
+  openRouterKey?: () => Promise<string | undefined>,
+  /** Read Antigravity's unified OAuth credential from OS storage (Windows Credential Manager). */
+  antigravityToken?: () => Promise<string | undefined>
 ): { refresh(): Promise<void>; stop(): void } {
   let timer: NodeJS.Timeout | null = null
   let inFlight: Promise<void> | null = null
@@ -448,10 +450,17 @@ export function startQuotaService(
         ...(process.platform === 'darwin' ? [] : [update(() => fetchMistralPlan(mistralRoot(getSettings(db)), db))]),
         update(async () => {
           const storedSecret = kvGet<string>(db, 'antigravity:clientSecret')
-          const agy = await fetchAntigravityQuota(storedSecret)
+          const previous = kvGet<AntigravityQuotaDTO>(db, 'quota:antigravity')
+          const agy = await fetchAntigravityQuota(storedSecret, antigravityToken)
           const verified = verifiedAntigravityClientSecret()
           if (verified && verified !== storedSecret) kvSet(db, 'antigravity:clientSecret', verified)
-          if (agy) kvSet(db, 'quota:antigravity', carryOverBuckets(kvGet<AntigravityQuotaDTO>(db, 'quota:antigravity'), agy))
+          if (agy) {
+            // Preserve the last good reading when Antigravity is closed and cannot be refreshed remotely (e.g. macOS Keychain-only sign-in).
+            const next = agy.error && !agy.buckets.length && previous?.buckets.length
+              ? { ...carryOverBuckets(null, previous), error: agy.error }
+              : carryOverBuckets(previous, agy)
+            kvSet(db, 'quota:antigravity', next)
+          }
         }),
         update(async () => {
           // Keep the last good spend when a refresh fails, marked with the new error (same as Claude below).

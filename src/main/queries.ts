@@ -404,8 +404,8 @@ const PROVIDER_NOTES: Record<ProviderId, string[]> = {
     'Costs are estimates; durations and statuses are recorded by ZCode.'
   ],
   antigravity: [
-    'Token usage comes from the Antigravity Token Monitor extension’s exported artifacts (per model call, with cache read/write shares).',
-    'Costs are API-equivalent estimates from the price catalog; quota windows are live from Google.'
+    'Token usage comes from Antigravity’s local conversation databases, rolling subagent and swarm threads into their parent session.',
+    'Costs are API-equivalent estimates from the price catalog; quota windows come live from Antigravity or Google.'
   ],
   copilot: [
     'Activity comes from the Copilot Chat session store in VS Code (turns per session/agent).',

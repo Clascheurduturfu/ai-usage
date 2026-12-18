@@ -4,7 +4,14 @@ import { fmtCount, fmtTokens, fmtUsd } from '../lib/format'
 export function SessionModels({ session, className = '' }: { session: SessionRow; className?: string }): React.ReactElement {
   const entries = session.modelBreakdown ?? []
   const models = entries.length ? entries.map(entry => entry.model) : session.models ?? [session.model]
-  if (models.length < 2) return <span className={`block max-w-[220px] truncate muted ${className}`} title={session.model}>{session.model}</span>
+  if (models.length < 2) {
+    return (
+      <span className={`block max-w-[240px] truncate muted ${className}`} title={session.subagentTokens ? `${session.model} · includes ${fmtTokens(session.subagentTokens)} agent tokens` : session.model}>
+        {session.model}
+        {!!session.subagentTokens && <small className="ml-1.5 opacity-75">· {fmtTokens(session.subagentTokens)} agents</small>}
+      </span>
+    )
+  }
   return <details className={`max-w-[320px] muted ${className}`}>
     <summary className="cursor-pointer select-none rounded focus-visible:outline-2 focus-visible:outline-offset-4" title="Usage by model">{session.model}</summary>
     <ul className="mt-3 space-y-3" aria-label="Usage by model">
