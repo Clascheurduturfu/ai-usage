@@ -170,12 +170,15 @@ describe('Claude Code sign-in renewal', () => {
     expect(run.mock.calls[0][1]).toEqual(['auth', 'status', '--json'])
     expect(await renewClaudeSignIn(run, '/bin/claude')).toBe('Claude Code is signed out on this device'); expect(run).toHaveBeenCalledOnce()
   })
-  it('on macOS, starts Claude Code in a hidden terminal when `auth status` left the sign-in expired', async () => {
+  it('on macOS and Linux, starts Claude Code in a hidden terminal when `auth status` left the sign-in expired', async () => {
     const run = vi.fn(async () => ({ stdout: JSON.stringify({ loggedIn: true }), stderr: '' })) as any
     const stale = async () => ({ accessToken: 'old', expiresAt: Date.now() - 60_000 })
     const start = vi.fn(async () => true)
     expect(await renewClaudeSignIn(run, '/bin/claude', stale, 'darwin', start)).toBeUndefined()
     expect(start).toHaveBeenCalledWith('/bin/claude', stale)
+    resetClaudeRenewal()
+    expect(await renewClaudeSignIn(run, '/bin/claude', stale, 'linux', start)).toBeUndefined()
+    expect(start).toHaveBeenCalledTimes(2)
     resetClaudeRenewal()
     expect(await renewClaudeSignIn(run, '/bin/claude', stale, 'darwin', async () => false)).toMatch(/did not renew/)
     resetClaudeRenewal()
@@ -183,10 +186,15 @@ describe('Claude Code sign-in renewal', () => {
     await renewClaudeSignIn(run, '/bin/claude', stale, 'win32', never); expect(never).not.toHaveBeenCalled()
   })
   it('finds the Claude Code copy bundled in Claude Desktop when the CLI is not installed', () => {
-    const home = tmp(), build = path.join(home, 'AppData/Roaming/Claude/claude-code/2.1.330/abc')
-    fs.mkdirSync(build, { recursive: true }); fs.writeFileSync(path.join(build, 'claude.exe'), '')
+    const home = tmp(), winBuild = path.join(home, 'AppData/Roaming/Claude/claude-code/2.1.330/abc')
+    fs.mkdirSync(winBuild, { recursive: true }); fs.writeFileSync(path.join(winBuild, 'claude.exe'), '')
+    const linuxBuild = path.join(home, '.config/Claude/claude-code/2.1.330/abc')
+    fs.mkdirSync(linuxBuild, { recursive: true }); fs.writeFileSync(path.join(linuxBuild, 'claude'), '')
     const saved = process.env.PATH; process.env.PATH = ''
-    try { expect(claudeCli(home, 'win32')).toBe(path.join(build, 'claude.exe')) } finally { process.env.PATH = saved }
+    try {
+      expect(claudeCli(home, 'win32')).toBe(path.join(winBuild, 'claude.exe'))
+      expect(claudeCli(home, 'linux')).toBe(path.join(linuxBuild, 'claude'))
+    } finally { process.env.PATH = saved }
   })
 })
 

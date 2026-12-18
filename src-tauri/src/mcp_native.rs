@@ -30,7 +30,14 @@ struct State {
 fn send(out: &Writer, value: Value) {
     if let Ok(mut stream) = out.lock() {
         let _ = writeln!(stream, "{}", value);
+        let _ = stream.flush();
     }
+}
+fn finish_control(out: &Writer, stream: &TcpStream) {
+    if let Ok(mut s) = out.lock() {
+        let _ = s.flush();
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 fn line(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
     let mut bytes = Vec::new();
@@ -72,13 +79,13 @@ impl State {
         self.journal();
     }
     fn journal(&self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let workers = self.workers.lock().unwrap();
             let _ = self.write_journal(&workers, None);
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn write_journal(
         &self,
         workers: &HashMap<String, Arc<Worker>>,
@@ -199,10 +206,12 @@ fn serve(mut stream: TcpStream, state: Arc<State>) {
             state.stop(id);
         }
         send(&out, state.snapshot());
+        finish_control(&out, &stream);
         return;
     }
     if action == "status" {
         send(&out, state.snapshot());
+        finish_control(&out, &stream);
         return;
     }
     if action == "stop" || action == "resume" {
@@ -211,6 +220,7 @@ fn serve(mut stream: TcpStream, state: Arc<State>) {
             state.pause(name, action == "stop");
         }
         send(&out, state.snapshot());
+        finish_control(&out, &stream);
         return;
     }
     if action != "spawn" {
@@ -283,7 +293,7 @@ fn serve(mut stream: TcpStream, state: Arc<State>) {
     if let Some(cwd) = frame["cwd"].as_str() {
         cmd.current_dir(cwd);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if state.write_journal(&workers, Some(&marker)).is_err() {
         send(
             &out,
@@ -384,7 +394,7 @@ fn serve(mut stream: TcpStream, state: Arc<State>) {
         }
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn recover(data: &std::path::Path, expected: Option<u32>) {
     let Ok(text) = std::fs::read_to_string(data.join("mcp-workers.json")) else {
         return;
@@ -410,7 +420,7 @@ fn recover(data: &std::path::Path, expected: Option<u32>) {
         }
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn guard(data: std::path::PathBuf, pid: u32) -> std::io::Result<()> {
     let identity = process_tree::process_identity(pid);
     while identity.is_some() && process_tree::process_identity(pid) == identity {
@@ -446,7 +456,7 @@ fn supervisor(data: std::path::PathBuf) -> std::io::Result<()> {
         .as_str()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(home).join(".agents"));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         recover(&data, None);
     }
@@ -458,7 +468,7 @@ fn supervisor(data: std::path::PathBuf) -> std::io::Result<()> {
         token,
     });
     state.journal();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -552,6 +562,10 @@ fn relay(pool: std::path::PathBuf, workspace: bool, name: Option<String>) -> std
                                 .stdin(Stdio::null())
                                 .stdout(Stdio::null())
                                 .stderr(Stdio::null());
+                            #[cfg(target_os = "linux")]
+                            for var in ["APPIMAGE", "APPDIR", "ARGV0", "OWD"] {
+                                cmd.env_remove(var);
+                            }
                             #[cfg(windows)]
                             {
                                 use std::os::windows::process::CommandExt;
@@ -601,7 +615,7 @@ fn relay(pool: std::path::PathBuf, workspace: bool, name: Option<String>) -> std
 }
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(i) = args.iter().position(|a| a == "--guard") {
         if let (Some(data), Some(pid)) = (
             args.get(i + 1),

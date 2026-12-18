@@ -1,7 +1,6 @@
-import os from 'node:os'
 import path from 'node:path'
 import type { Settings } from '../../shared/types'
-import { existsFile } from '../paths'
+import { configBasePath, existsFile } from '../paths'
 import { kvGet, kvSet, openExternalDb, upsertEvents, type DB, type UpsertEvent } from '../db'
 import { hashLine } from './jsonl'
 import { ProviderAdapter, ScanOutcome } from './types'
@@ -17,9 +16,7 @@ import { ProviderAdapter, ScanOutcome } from './types'
 export function cursorStateDb(settings?: Pick<Settings, 'paths'>): string {
   const custom = settings?.paths.cursor?.trim()
   if (custom) return custom.endsWith('.vscdb') ? custom : path.join(custom, 'User', 'globalStorage', 'state.vscdb')
-  const base = process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support')
-    : process.platform === 'win32' ? process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming') : path.join(os.homedir(), '.config')
-  return path.join(base, 'Cursor', 'User', 'globalStorage', 'state.vscdb')
+  return path.join(configBasePath(), 'Cursor', 'User', 'globalStorage', 'state.vscdb')
 }
 
 const EXPORT_URL = 'https://cursor.com/api/dashboard/export-usage-events-csv'

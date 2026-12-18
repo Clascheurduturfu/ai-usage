@@ -75,6 +75,7 @@ export class ManagerService {
       if (this.timer) clearTimeout(this.timer)
       this.timer = setTimeout(() => { void this.dispatch('library:changed', null).catch(e => { this.log(e.message); void this.native('notify', 'Agent sync failed. Open AI Usage for details.').catch(() => undefined) }); this.notify() }, 1500)
     })
+    this.watcher.on('error', error => this.log(`Library watcher: ${error.message}`))
     this.shareTimer = setInterval(() => {
       if (this.sharing.status().enabled && this.sharing.status().unlocked) void this.dispatch('sharing:auto', {}).catch(e => { if (!e.message.includes('No shared bundle')) this.log(e.message) })
     }, 60_000)

@@ -96,7 +96,10 @@ export function startClaudeHidden(cli: string, read: typeof readClaudeOAuth = re
       try { process.kill(-child.pid!, 'SIGTERM') } catch { child?.kill('SIGTERM') }
       resolve(ok)
     }
-    try { child = spawn('/usr/bin/script', ['-q', '/dev/null', cli], { cwd: os.homedir(), env, stdio: ['pipe', 'ignore', 'ignore'], detached: true }) } catch { resolve(false); return }
+    const scriptArgs = process.platform === 'linux'
+      ? ['-q', '-c', `'${cli.replaceAll("'", "'\\''")}'`, '/dev/null']
+      : ['-q', '/dev/null', cli]
+    try { child = spawn('/usr/bin/script', scriptArgs, { cwd: os.homedir(), env, stdio: ['pipe', 'ignore', 'ignore'], detached: true }) } catch { resolve(false); return }
     child.on('error', () => stop(false))
     const started = Date.now()
     timer = setInterval(() => { void read().then(oauth => { if (oauth?.accessToken && !expired(oauth)) stop(true); else if (Date.now() - started > limitMs) stop(false) }, () => undefined) }, 2_000)
@@ -118,7 +121,7 @@ export async function renewClaudeSignIn(run: typeof exec = exec, cli = claudeCli
     const status = JSON.parse(String(stdout).trim() || '{}')
     if (status.loggedIn === false) lastRenewal.error = 'Claude Code is signed out on this device'
   } catch (error) { lastRenewal.error = `renewing failed (${(error as Error).message.split(/\r?\n/)[0].slice(0, 160)})` }
-  if (!lastRenewal.error && platform === 'darwin') {
+  if (!lastRenewal.error && (platform === 'darwin' || platform === 'linux')) {
     const now = await read().catch(() => null)
     if (now?.accessToken && expired(now) && !await start(cli, read)) lastRenewal.error = 'starting Claude Code did not renew it within 30 seconds'
   }

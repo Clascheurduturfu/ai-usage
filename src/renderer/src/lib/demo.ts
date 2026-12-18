@@ -90,7 +90,7 @@ function demoUpdateApi(): Partial<AiuApi> {
 export function installDemo(): void {
   document.documentElement.dataset.demo = 'true'
   const demo: Partial<AiuApi> = {
-    meta: async () => ({ version: `${APP_VERSION} · preview`, platform: 'sample data', userDataPath: 'Sample data only', appDbPath: 'Sample data only' }),
+    meta: async () => ({ version: APP_VERSION, platform: 'sample data', userDataPath: 'Sample data only', appDbPath: 'Sample data only' }),
     getSettings: async () => structuredClone(settings), setSettings: async (patch) => { settings = { ...settings, ...patch }; return structuredClone(settings) },
     getOverview: async () => overview(), getQuota: async () => structuredClone(quota),
     refreshQuota: async () => {
@@ -116,6 +116,9 @@ export function installDemo(): void {
       sessions: selected({ days: 90, provider: id }), tools: [{ name: 'Read', count: 40, lastUsed: now }], blocks: [], activityHistory: [], limit: null, breakdowns: [], notes: ['Development preview using fictional data.'] }),
     getPriceCatalog: async () => [{ label: 'Sample model', matchSource: 'Sample', price: { input: 3, output: 15, cacheRead: .3, cacheWrite: 3.75 } }],
     fullRescan: async () => overview().scan, reindex: async () => overview().scan, pickFolder: async () => 'C:/Sample-custom-folder', openPath: async () => '', onDataUpdated: () => () => undefined,
+    onBackendReady: () => () => undefined, onBackendStatus: () => () => undefined,
+    backendStatus: async () => ({ state: 'connected', attempt: 0, reason: null }),
+    restartBackend: async () => ({ state: 'connected', attempt: 0, reason: null }),
     ...demoManagerApi(),
     ...demoUpdateApi()
   }

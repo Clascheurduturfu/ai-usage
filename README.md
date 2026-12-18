@@ -1,8 +1,8 @@
 <div align="center">
   <img src="docs/assets/overview.svg" alt="AI Usage: your AI control room, with capacity cards and a shared agent library" width="100%" />
   <br /><br />
-  <a href="https://github.com/Clascheurduturfu/ai-usage/releases"><img alt="Version 1.0.0-rc.21" src="https://img.shields.io/badge/version-1.0.0--rc.21-83dfb0?style=flat-square" /></a>
-  <img alt="Windows and macOS" src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS-7ca7ff?style=flat-square" />
+  <a href="https://github.com/Clascheurduturfu/ai-usage/releases"><img alt="Version 1.0.0-rc.22" src="https://img.shields.io/badge/version-1.0.0--rc.22-83dfb0?style=flat-square" /></a>
+  <img alt="Windows, macOS and Linux" src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-7ca7ff?style=flat-square" />
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-c7bbff?style=flat-square" /></a>
   <img alt="Local usage data, optional encrypted sharing" src="https://img.shields.io/badge/data-local%20%C2%B7%20optional%20sharing-e4c990?style=flat-square" />
   <br /><br />
@@ -47,12 +47,12 @@ The app's MCP preparation catalog recognizes Blender Lab, Playwright, Computer U
 
 ## Getting started
 
-1. Install the appropriate package from [Releases](https://github.com/Clascheurduturfu/ai-usage/releases): **Windows x64** or **macOS Apple Silicon**.
+1. Install the appropriate package from [Releases](https://github.com/Clascheurduturfu/ai-usage/releases): **Windows x64**, **macOS Apple Silicon** or **Linux x64** (`.deb` or `.AppImage`).
 2. Open AI Usage and review **Connected tools**. Run a coding tool once if it has no local history yet, or select a custom data folder in Settings.
 3. Add your MCP definitions and skills in **Shared library**, prepare local servers, review Sync and restart the coding clients after their configuration changes. Automatic sync is initially off; enable it when you are ready.
 4. Add endpoints or profiles only when you need them. A fresh installation has 20 generic provider and local-server definitions and no saved profiles, accounts, MCP registrations, keys or ntfy channel.
 
-Packages bundle Node and SQLite; end users do not need to install Node just to run AI Usage. Windows uses WebView2. Source-built macOS packages target macOS 12 or later. Version 1.0-beta-2 packages are unsigned on Windows and ad-hoc signed on macOS, without notarization. Settings → Updates checks GitHub Releases on a Stable or Preview channel, verifies the download's SHA-256 digest and installs only when you choose to.
+Packages bundle Node and SQLite; end users do not need to install Node just to run AI Usage. Windows uses WebView2; Linux uses WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`), GTK 3, AppIndicator (`libayatana-appindicator3-1`) for the system tray and Secret Service (GNOME Keyring or KWallet) for the device vault. Source-built macOS packages target macOS 12 or later. Version 1.0-beta-2 packages are unsigned on Windows and ad-hoc signed on macOS, without notarization. Settings → Updates checks GitHub Releases on a Stable or Preview channel, verifies the download's SHA-256 digest and installs only when you choose to (AppImage installs can update and restart in place; `.deb` builds link to Releases).
 
 **Moving from a private beta on macOS?** Publish a fresh encrypted library before replacing that installation. The public app uses a new app/Keychain identity, so its vault cannot directly unlock beta credentials. Enter your Sharing passphrase and Import to protect those credentials under the public identity. Keep the beta and its data until the import succeeds; provider sign-ins absent from the bundle need reconnecting. The public version series starts at 1.0.0-beta.3 independently of private beta numbering.
 
@@ -82,7 +82,7 @@ The optional [Android companion source](android/) provides snapshot views and ho
 
 ## Build from source
 
-Use **Node.js 24.14 or later**, **Rust stable**, and the [Tauri native prerequisites](https://v2.tauri.app/start/prerequisites/). Windows builds need MSVC build tools; macOS builds need Xcode command-line tools.
+Use **Node.js 24.14 or later**, **Rust stable**, and the [Tauri native prerequisites](https://v2.tauri.app/start/prerequisites/). Windows builds need MSVC build tools; macOS builds need Xcode command-line tools; Debian/Ubuntu Linux builds need `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`, `pkg-config`, `libssl-dev` and `libfuse2` (`libfuse2t64` on Ubuntu 24.04+ for AppImage bundling).
 
 ```sh
 git clone https://github.com/Clascheurduturfu/ai-usage.git
@@ -91,10 +91,16 @@ npm ci
 npm run dev
 ```
 
-Build a Windows installer:
+Build a Windows installer (or Linux `.deb` and `.AppImage` packages on Linux):
 
 ```sh
 npm run dist
+```
+
+Build Linux `.deb` and `.AppImage` packages explicitly on Linux:
+
+```sh
+sh scripts/build-linux.sh
 ```
 
 Build the macOS app and DMG on a Mac:
@@ -111,7 +117,7 @@ For a UI-only preview with fictional data:
 npm run preview:ui
 ```
 
-Generated installers live under `src-tauri/target/release/bundle/` and are ignored by Git. The build workflow packages Windows and Apple Silicon macOS artifacts; it does not automatically publish releases. See [Contributing](CONTRIBUTING.md) for available validation commands.
+Generated installers live under `src-tauri/target/release/bundle/` and are ignored by Git. The build workflow packages Windows, Apple Silicon macOS and x64 Linux artifacts; it does not automatically publish releases. See [Contributing](CONTRIBUTING.md) for available validation commands.
 
 ## Project layout
 

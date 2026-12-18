@@ -189,7 +189,7 @@ export class Scanner {
       const id = next.value
       this.pending.delete(id)
       this.lastProviderScanAt.set(id, Date.now())
-      void this.scanProvider(id).then(() => {
+      void this.scanProvider(id).catch(() => undefined).then(() => {
         if (!this.closed) this.rescanTimer = setTimeout(run, 500)
       })
     }

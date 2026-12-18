@@ -1,7 +1,7 @@
 {
   "name": "ai-usage",
   "productName": "AI Usage",
-  "version": "1.0.0-rc.21",
+  "version": "1.0.0-rc.22",
   "description": "Your AI control room for quotas, usage, endpoints and shared agent libraries.",
   "author": "Clascheurduturfu",
   "license": "MIT",
@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build-broker.mjs && vite build",
     "dist": "node scripts/build-desktop.mjs",
+    "dist:linux": "sh scripts/build-linux.sh",
     "pack": "node scripts/build-desktop.mjs --no-bundle",
     "preview:ui": "node scripts/preview.mjs",
     "build:broker": "node scripts/build-broker.mjs",

@@ -178,7 +178,7 @@ export function Toggle({ checked, partial, onChange, label, disabled, title }: {
 }
 
 export function Drawer({ title, close, children }: { title: string; close(): void; children: ReactNode }) {
-  const panel = useRef<HTMLElement>(null), closeRef = useRef(close); closeRef.current = close
+  const panel = useRef<HTMLElement>(null), closeRef = useRef(close), startedOutside = useRef(false); closeRef.current = close
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
     const controls = (): HTMLElement[] => [...(panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]') ?? [])]
@@ -186,7 +186,18 @@ export function Drawer({ title, close, children }: { title: string; close(): voi
     const handler = (e: KeyboardEvent): void => { if (e.key === 'Escape') closeRef.current(); if (e.key === 'Tab') { const list = controls(), first = list[0], last = list.at(-1); if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus() } else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus() } } }
     window.addEventListener('keydown', handler); return () => { window.removeEventListener('keydown', handler); if (previous?.isConnected) previous.focus() }
   }, [])
-  return <div className="manager-overlay"><section ref={panel} className="manager-drawer" role="dialog" aria-modal="true" aria-label={title}><div className="manager-drawer-head"><h2>{title}</h2><button type="button" className="icon-btn" onClick={close} aria-label="Close"><X size={18} /></button></div>{children}</section></div>
+  return (
+    <div
+      className="manager-overlay"
+      onPointerDown={e => { startedOutside.current = e.target === e.currentTarget }}
+      onClick={e => { if (startedOutside.current && e.target === e.currentTarget) close() }}
+    >
+      <section ref={panel} className="manager-drawer" role="dialog" aria-modal="true" aria-label={title}>
+        <div className="manager-drawer-head"><h2>{title}</h2><button type="button" className="icon-btn" onClick={close} aria-label="Close"><X size={18} /></button></div>
+        {children}
+      </section>
+    </div>
+  )
 }
 
 export function ConfirmDialog({
@@ -211,6 +222,7 @@ export function ConfirmDialog({
   children: ReactNode
 }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const startedOutside = useRef(false)
   const titleId = useId()
   useEffect(() => {
     const dialog = ref.current
@@ -224,7 +236,8 @@ export function ConfirmDialog({
       ref={ref}
       className="confirm-dialog"
       aria-labelledby={titleId}
-      onClick={e => { if (e.target === ref.current && !busy) ref.current?.close('cancel') }}
+      onPointerDown={e => { startedOutside.current = e.target === ref.current }}
+      onClick={e => { if (startedOutside.current && e.target === ref.current && !busy) ref.current?.close('cancel') }}
       onCancel={e => { if (busy) { e.preventDefault(); return } }}
       onClose={() => {
         const dialog = ref.current
@@ -396,7 +409,7 @@ export function Sparkline({
   )
 }
 
-export function EmptyState({ title, hint, icon }: { title: string; hint?: string; icon?: ReactNode }) {
+export function EmptyState({ title, hint, icon, action }: { title: string; hint?: string; icon?: ReactNode; action?: ReactNode }) {
   return (
     <div className="flex flex-col items-center justify-center py-16 gap-3 text-center px-8">
       {icon && (
@@ -410,6 +423,7 @@ export function EmptyState({ title, hint, icon }: { title: string; hint?: string
           {hint}
         </div>
       )}
+      {action && <div className="mt-1">{action}</div>}
     </div>
   )
 }

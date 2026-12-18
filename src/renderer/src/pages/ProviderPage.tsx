@@ -17,12 +17,13 @@ export default function ProviderPage({ id }: { id: ProviderId }): React.ReactEle
   const [error, setError] = useState<string | null>(null)
   const [tab, setTab] = useState<typeof TABS[number]>('Activity')
   const [days, setDays] = useState(30)
+  const [retryCount, setRetryCount] = useState(0)
   useEffect(() => {
     let cancelled = false
-    void api().getProvider(id).then((d) => { if (!cancelled) { setDetail(d); setError(null) } }).catch((e) => { if (!cancelled) setError(String(e)) })
+    void api().getProvider(id).then((d) => { if (!cancelled) { setDetail(d); setError(null) } }).catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)) })
     return () => { cancelled = true }
-  }, [id, version])
-  if (error) return <div className="page"><EmptyState title="Couldn’t load tool data" hint={error} /></div>
+  }, [id, version, retryCount])
+  if (error) return <div className="page"><EmptyState title="Couldn’t load tool data" hint={error} action={<Btn onClick={() => setRetryCount(n => n + 1)}>Retry</Btn>} /></div>
   if (!detail || !settings || !overview) return <div className="page"><LoadingRows rows={9} /></div>
   const s = detail.summary, color = PROVIDER_COLORS[id]
   const requestKind = isRequestKind(id) || (s.tokens30d === 0 && s.requests30d > 0)

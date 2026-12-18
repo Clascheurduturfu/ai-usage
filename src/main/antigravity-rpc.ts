@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -53,12 +54,60 @@ async function discoverWindows(): Promise<Endpoint | undefined> {
     if (found) return found
   }
 }
-const discover = (): Promise<Endpoint | undefined> => process.platform === 'win32' ? discoverWindows() : discoverMac()
+export async function readDaemonHub(pid: number, dir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon')): Promise<{ port: number; csrf: string } | undefined> {
+  const files = await fs.readdir(dir).catch(() => [])
+  for (const file of files) {
+    if (!/^hub_\d+\.json$/.test(file)) continue
+    try {
+      const info = JSON.parse(await fs.readFile(path.join(dir, file), 'utf8'))
+      const port = Number(info?.httpPort)
+      if (Number(info?.pid) !== pid || typeof info?.csrfToken !== 'string' || !info.csrfToken || !Number.isInteger(port) || port <= 0 || port >= 65536) continue
+      return { port, csrf: info.csrfToken }
+    } catch { /* Ignore invalid or transient daemon metadata files. */ }
+  }
+}
+
+/** Linux: current user's installed Antigravity language_server, its CSRF token and loopback listeners. */
+async function discoverLinux(): Promise<Endpoint | undefined> {
+  const { stdout } = await exec('ps', ['-ax', '-o', 'uid=,pid=,command='], { timeout: 5000, maxBuffer: 2 * 1024 * 1024 })
+  for (const line of stdout.split('\n')) {
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)
+    if (!match || Number(match[1]) !== process.getuid?.()) continue
+    const command = match[3]
+    const exe = command.split(/\s+/)[0] ?? ''
+    if (!/antigravity/i.test(exe) || !/(?:^|\/)language_server(?:_linux_(?:x64|arm64|arm))?$/.test(exe)) continue
+    const pid = match[2]
+    const csrf = command.match(/--csrf_token(?:=|\s+)(\S+)/)?.[1]
+    if (!csrf) {
+      const hub = await readDaemonHub(Number(pid))
+      if (!hub) continue
+      const found = await probe(hub.csrf, [hub.port])
+      if (found) return found
+      continue
+    }
+    let ports: number[] = []
+    const ss = await exec('ss', ['-H', '-ltnp'], { timeout: 5000, maxBuffer: 256 * 1024 }).catch(() => null)
+    if (ss?.stdout) {
+      const pidTag = new RegExp(`\\bpid=${pid}\\b`)
+      ports = [...new Set(ss.stdout.split('\n').filter(l => pidTag.test(l)).flatMap(l => {
+        const m = l.match(/\s(?:127\.0\.0\.1|\[::1\]|\*|0\.0\.0\.0):(\d+)\s/)
+        return m ? [Number(m[1])] : []
+      }))].filter(port => port > 0 && port < 65536)
+    }
+    if (!ports.length) {
+      const listeners = await exec('lsof', ['-a', '-p', pid, '-iTCP', '-sTCP:LISTEN', '-nP', '-Fn'], { timeout: 5000, maxBuffer: 64 * 1024 }).catch(() => ({ stdout: '' }))
+      ports = [...new Set([...listeners.stdout.matchAll(/^n(?:127\.0\.0\.1|\[::1\]|\*):(\d+)$/gm)].map(m => Number(m[1])))].filter(port => port > 0 && port < 65536)
+    }
+    const found = await probe(csrf, ports)
+    if (found) return found
+  }
+}
+const discover = (): Promise<Endpoint | undefined> => process.platform === 'win32' ? discoverWindows() : process.platform === 'linux' ? discoverLinux() : discoverMac()
 // Windows uses the local server only for quotas; MCP status there still comes from the config files.
 const WINDOWS_METHODS: ReadonlySet<Method> = new Set(['GetUserStatus', 'RetrieveUserQuotaSummary'])
 /** Only the current user's installed Antigravity client, with no prompts or tool actions. */
 export async function antigravityRpc(method: Method): Promise<any | undefined> {
-  if (!(process.platform === 'darwin' || (process.platform === 'win32' && WINDOWS_METHODS.has(method))) || process.env.AIU_PROFILE || (process.env.AIU_HOME && process.env.AIU_HOME !== os.homedir())) return undefined
+  if (!(process.platform === 'darwin' || process.platform === 'linux' || (process.platform === 'win32' && WINDOWS_METHODS.has(method))) || process.env.AIU_PROFILE || (process.env.AIU_HOME && process.env.AIU_HOME !== os.homedir())) return undefined
   try {
     if (!cached || Date.now() - cached.checkedAt > 60_000) {
       discovery ??= discover().finally(() => { discovery = undefined })

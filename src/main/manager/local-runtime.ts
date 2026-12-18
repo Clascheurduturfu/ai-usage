@@ -44,7 +44,7 @@ export class LocalRuntime {
           this.cache.set(key, { value, expires: Date.now() + 10 * 60_000 })
         }
         return value
-      } finally { if (session.control === channel) session.control = undefined; await channel.close() }
+      } finally { if (session.control === channel) session.control = undefined; await channel.close().catch(() => undefined) }
     })
     this.discoveryQueues.set(session.name, task)
     this.discovery.set(key, task)
@@ -133,7 +133,7 @@ export class LocalSession {
       if (generation !== this.generation) throw new Error('MCP stopped during startup')
       this.runtime.notify()
       return channel
-    } catch (error) { if (this.worker === channel) this.worker = undefined; await channel.close(); throw error }
+    } catch (error) { if (this.worker === channel) this.worker = undefined; await channel.close().catch(() => undefined); throw error }
   }
   async send(message: Frame): Promise<void> {
     this.assertAvailable(); this.lastActivity = Date.now()
@@ -177,6 +177,6 @@ export class LocalSession {
     this.queue = run
     await run
   }
-  async release(): Promise<void> { this.generation++; const worker = this.worker, control = this.control; this.worker = undefined; this.control = undefined; await Promise.all([worker?.close(), control?.close()]); this.runtime.notify() }
+  async release(): Promise<void> { this.generation++; const worker = this.worker, control = this.control; this.worker = undefined; this.control = undefined; await Promise.allSettled([worker?.close(), control?.close()]); this.runtime.notify() }
   async close(): Promise<void> { this.closed = true; await this.release(); this.runtime.sessions.delete(this) }
 }

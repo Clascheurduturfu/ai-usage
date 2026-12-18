@@ -2,18 +2,43 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::{collections::HashMap, io::{BufRead, BufReader, Write}, process::{Child, ChildStdin, Command, Stdio}, sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex}};
-use tauri::{Emitter, Manager, menu::{Menu, MenuItem}, tray::{TrayIconBuilder, TrayIconEvent, MouseButtonState, MouseButton}, WebviewUrl, WebviewWindowBuilder};
+use std::{collections::HashMap, io::{BufRead, BufReader, Write}, process::{Child, ChildStdin, Command, Stdio}, sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
+use tauri::{Emitter, Manager, menu::{Menu, MenuItem}, tray::{TrayIconBuilder, TrayIconEvent, MouseButtonState, MouseButton}, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
-struct Broker {
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendStatus {
+    state: String,
+    attempt: u32,
+    reason: Option<String>,
+}
+
+struct LiveBroker {
+    generation: u64,
     input: Mutex<ChildStdin>,
     child: Mutex<Child>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    started_at: Instant,
+}
+
+struct BrokerState {
+    live: Option<Arc<LiveBroker>>,
+    status: BackendStatus,
+    shutting_down: bool,
+    restart_times: Vec<Instant>,
+    restarting: bool,
+    next_generation: u64,
+}
+
+struct Broker {
+    app: tauri::AppHandle,
+    state: Mutex<BrokerState>,
+    pending: Mutex<HashMap<u64, (u64, oneshot::Sender<Result<Value, String>>)>>,
+    ready_notify: Notify,
     next: AtomicU64,
 }
 
@@ -72,28 +97,362 @@ fn refresh_tray_quotas(app: tauri::AppHandle) {
     });
 }
 
+const MAX_AUTO_RESTARTS: usize = 5;
+const RESTART_WINDOW: Duration = Duration::from_secs(120);
+const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
+
+fn summarize_crash_log(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() { return None; }
+    // Prefer the most recent line naming an Error/Exception; fall back to the last non-version line.
+    let chosen = lines.iter().rev().find(|l| l.contains("Error:") || l.contains("Exception") || l.contains("ERR_"))
+        .or_else(|| lines.iter().rev().find(|l| !l.starts_with("Node.js v") && !l.starts_with("at ") && **l != "^"))
+        .copied()?;
+    let clipped: String = chosen.chars().take(220).collect();
+    Some(clipped)
+}
+
+fn archive_startup_log(directory: &std::path::Path) -> Option<String> {
+    let log = directory.join("broker-startup.log");
+    let reason = summarize_crash_log(&log);
+    if std::fs::metadata(&log).map(|m| m.len() > 0).unwrap_or(false) {
+        let _ = std::fs::copy(&log, directory.join("broker-last-crash.log"));
+    }
+    reason
+}
+
 impl Broker {
-    fn send(&self, value: Value) -> Result<(), String> {
-        let mut input = self.input.lock().map_err(|_| "Backend input unavailable")?;
+    fn new(app: tauri::AppHandle) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            state: Mutex::new(BrokerState {
+                live: None,
+                status: BackendStatus { state: "starting".into(), attempt: 0, reason: None },
+                shutting_down: false,
+                restart_times: Vec::new(),
+                restarting: false,
+                next_generation: 0,
+            }),
+            pending: Mutex::new(HashMap::new()),
+            ready_notify: Notify::new(),
+            next: AtomicU64::new(1),
+        })
+    }
+
+    fn status(&self) -> BackendStatus {
+        self.state.lock().unwrap().status.clone()
+    }
+
+    fn emit_status(&self, status: &BackendStatus) {
+        let _ = self.app.emit("backend:status", status);
+    }
+
+    fn write_to(live: &LiveBroker, value: &Value) -> Result<(), String> {
+        let mut input = live.input.lock().map_err(|_| "Backend input unavailable")?;
         writeln!(input, "{}", value).and_then(|_| input.flush()).map_err(|_| "Backend disconnected".into())
     }
-    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().map_err(|_| "Backend busy")?.insert(id, tx);
-        if let Err(err) = self.send(json!({"id": id, "method": method, "params": params})) {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(err);
+
+    fn spawn_now(self: &Arc<Self>) -> Result<(), String> {
+        let mut child = build_broker_command(&self.app)?.spawn().map_err(|e| format!("Failed to start backend: {}", e))?;
+        let stdout = child.stdout.take().ok_or("Backend stdout unavailable")?;
+        let stdin = child.stdin.take().ok_or("Backend stdin unavailable")?;
+        let (live, status) = {
+            let mut st = self.state.lock().unwrap();
+            if st.shutting_down {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Application is shutting down".into());
+            }
+            st.next_generation += 1;
+            let generation = st.next_generation;
+            let live = Arc::new(LiveBroker {
+                generation,
+                input: Mutex::new(stdin),
+                child: Mutex::new(child),
+                started_at: Instant::now(),
+            });
+            st.live = Some(live.clone());
+            st.restarting = false;
+            st.status = BackendStatus { state: "connected".into(), attempt: 0, reason: None };
+            (live, st.status.clone())
+        };
+        self.emit_status(&status);
+        self.ready_notify.notify_waiters();
+
+        let broker = self.clone();
+        let app = self.app.clone();
+        let generation = live.generation;
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break; };
+                let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue; };
+                if let Some(native_id) = frame.get("nativeId").cloned() {
+                    // Native work (Keychain, elevation helpers, notifications) runs on its own thread:
+                    // a Keychain prompt waiting for the user must not hold up every other backend
+                    // reply and event behind it, which froze the window.
+                    let (live, app, frame) = (live.clone(), app.clone(), frame.clone());
+                    std::thread::spawn(move || {
+                        let response = handle_native_frame(&app, &frame, native_id);
+                        let _ = Broker::write_to(&live, &response);
+                    });
+                } else if let Some(event) = frame["event"].as_str() {
+                    if event == "backend:ready" {
+                        let status = {
+                            let mut st = broker.state.lock().unwrap();
+                            if st.live.as_ref().is_some_and(|l| l.generation == generation) {
+                                st.status = BackendStatus { state: "connected".into(), attempt: 0, reason: None };
+                                Some(st.status.clone())
+                            } else { None }
+                        };
+                        if let Some(status) = status { broker.emit_status(&status); }
+                        refresh_tray_quotas(app.clone());
+                    }
+                    let _ = app.emit(event, frame.get("data").unwrap_or(&Value::Null));
+                    if event == "data:updated" { refresh_tray_quotas(app.clone()); }
+                } else if let Some(id) = frame["id"].as_u64() {
+                    if let Some((_, tx)) = broker.pending.lock().unwrap().remove(&id) {
+                        let result = if let Some(err) = frame["error"].as_str() { Err(err.to_string()) } else { Ok(frame["result"].clone()) };
+                        let _ = tx.send(result);
+                    }
+                }
+            }
+            if let Ok(mut child) = live.child.lock() { let _ = child.try_wait(); }
+            let reason = archive_startup_log(&profile_directory());
+            broker.handle_exit(generation, reason);
+        });
+        Ok(())
+    }
+
+    fn fail_generation(&self, generation: u64, message: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        let ids: Vec<u64> = pending.iter().filter(|(_, (g, _))| *g == generation).map(|(id, _)| *id).collect();
+        for id in ids {
+            if let Some((_, tx)) = pending.remove(&id) {
+                let _ = tx.send(Err(message.into()));
+            }
         }
-        let result = tokio::time::timeout(std::time::Duration::from_secs(180), rx).await;
-        self.pending.lock().unwrap().remove(&id);
-        result.map_err(|_| "Operation timed out".to_string())?.map_err(|_| "Backend stopped".to_string())?
+    }
+
+    fn handle_exit(self: &Arc<Self>, generation: u64, reason: Option<String>) {
+        let schedule: Option<(u32, u64)> = {
+            let mut st = self.state.lock().unwrap();
+            let current = st.live.as_ref().is_some_and(|l| l.generation == generation);
+            if !current {
+                return;
+            }
+            let uptime = st.live.as_ref().map(|l| l.started_at.elapsed()).unwrap_or_default();
+            st.live = None;
+            if st.shutting_down {
+                st.status = BackendStatus { state: "disconnected".into(), attempt: 0, reason: None };
+                return;
+            }
+            let now = Instant::now();
+            if uptime >= HEALTHY_UPTIME {
+                st.restart_times.clear();
+            } else {
+                st.restart_times.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+            }
+            if st.restart_times.len() >= MAX_AUTO_RESTARTS {
+                st.restarting = false;
+                st.status = BackendStatus {
+                    state: "disconnected".into(),
+                    attempt: st.restart_times.len() as u32,
+                    reason: Some(reason.clone().unwrap_or_else(|| "Backend stopped repeatedly".into())),
+                };
+                None
+            } else {
+                st.restart_times.push(now);
+                let attempt = st.restart_times.len() as u32;
+                let delay_ms = match attempt { 1 => 500, 2 => 1500, 3 => 3000, 4 => 6000, _ => 10_000 };
+                st.restarting = true;
+                st.status = BackendStatus { state: "reconnecting".into(), attempt, reason: reason.clone() };
+                Some((attempt, delay_ms))
+            }
+        };
+
+        let status = self.status();
+        self.emit_status(&status);
+        let err_msg = if schedule.is_some() {
+            "Backend reconnecting…".to_string()
+        } else {
+            reason.clone().map(|r| format!("Backend disconnected ({})", r)).unwrap_or_else(|| "Backend disconnected".into())
+        };
+        self.fail_generation(generation, &err_msg);
+
+        if let Some((attempt, delay_ms)) = schedule {
+            let broker = self.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let should_spawn = {
+                    let st = broker.state.lock().unwrap();
+                    !st.shutting_down && st.live.is_none() && st.restarting
+                };
+                if !should_spawn { return; }
+                match broker.spawn_now() {
+                    Ok(()) => {
+                        let _ = broker.app.emit("data:updated", Value::Null);
+                        let _ = broker.app.emit("manager:updated", Value::Null);
+                        refresh_tray_quotas(broker.app.clone());
+                    }
+                    Err(err) => {
+                        let status = {
+                            let mut st = broker.state.lock().unwrap();
+                            st.restarting = false;
+                            st.status = BackendStatus { state: "disconnected".into(), attempt, reason: Some(err.clone()) };
+                            st.status.clone()
+                        };
+                        broker.emit_status(&status);
+                        let _ = broker.app.emit("backend:error", err);
+                        broker.ready_notify.notify_waiters();
+                    }
+                }
+            });
+        } else {
+            let _ = self.app.emit("backend:error", err_msg);
+            self.ready_notify.notify_waiters();
+        }
+    }
+
+    async fn wait_for_live(self: &Arc<Self>, wait: Duration) -> Result<Arc<LiveBroker>, String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let (live, transient, reason) = {
+                let st = self.state.lock().unwrap();
+                let transient = !st.shutting_down && (st.restarting || st.status.state == "starting" || st.status.state == "reconnecting");
+                (st.live.clone(), transient, st.status.reason.clone())
+            };
+            if let Some(live) = live { return Ok(live); }
+            if !transient {
+                return Err(reason.map(|r| format!("Backend disconnected: {}", r)).unwrap_or_else(|| "Backend disconnected".into()));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Backend is still reconnecting; retry in a moment".into());
+            }
+            let notified = self.ready_notify.notified();
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(500)), notified).await;
+        }
+    }
+
+    fn is_idempotent_read(method: &str) -> bool {
+        matches!(
+            method,
+            "app:meta"
+                | "settings:get"
+                | "data:overview"
+                | "data:provider"
+                | "data:analytics"
+                | "data:history"
+                | "pricing:catalog"
+                | "quota:get"
+                | "tray:quotas"
+                | "manager:get"
+                | "update:status"
+                | "sharing:settings"
+                | "sharing:exists"
+                | "migration:preview"
+                | "skill:read"
+                | "mcp:localLaunchGet"
+        )
+    }
+
+    async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, String> {
+        for attempt in 0..2 {
+            let live = self.wait_for_live(Duration::from_secs(10)).await?;
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().map_err(|_| "Backend busy")?.insert(id, (live.generation, tx));
+            if Self::write_to(&live, &json!({"id": id, "method": method, "params": params})).is_err() {
+                self.pending.lock().unwrap().remove(&id);
+                let reason = archive_startup_log(&profile_directory());
+                self.handle_exit(live.generation, reason);
+                if attempt == 0 { continue; }
+                return Err("Backend disconnected".into());
+            }
+            let result = tokio::time::timeout(Duration::from_secs(180), rx).await;
+            self.pending.lock().unwrap().remove(&id);
+            match result {
+                Err(_) => return Err("Operation timed out".into()),
+                Ok(Err(_)) => {
+                    if attempt == 0 && Self::is_idempotent_read(method) { continue; }
+                    return Err("Backend stopped".into());
+                }
+                Ok(Ok(Err(err))) if attempt == 0 && Self::is_idempotent_read(method) && err.starts_with("Backend reconnecting") => {
+                    continue;
+                }
+                Ok(Ok(val)) => return val,
+            }
+        }
+        Err("Backend disconnected".into())
+    }
+
+    async fn restart_manual(self: &Arc<Self>) -> Result<BackendStatus, String> {
+        let old = {
+            let mut st = self.state.lock().unwrap();
+            if st.shutting_down { return Err("Application is shutting down".into()); }
+            st.restart_times.clear();
+            st.restarting = true;
+            st.status = BackendStatus { state: "reconnecting".into(), attempt: 1, reason: None };
+            st.live.take()
+        };
+        let status = self.status();
+        self.emit_status(&status);
+        if let Some(old) = old {
+            self.fail_generation(old.generation, "Backend restarting…");
+            let _ = Self::write_to(&old, &json!({"id": 0, "method": "app:shutdown"}));
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Ok(mut child) = old.child.lock() {
+                    for _ in 0..15 {
+                        if child.try_wait().ok().flatten().is_some() { return; }
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }).await.ok();
+        }
+        self.spawn_now()?;
+        let _ = self.app.emit("data:updated", Value::Null);
+        let _ = self.app.emit("manager:updated", Value::Null);
+        refresh_tray_quotas(self.app.clone());
+        Ok(self.status())
+    }
+
+    fn shutdown(&self) {
+        let live = {
+            let mut st = self.state.lock().unwrap();
+            st.shutting_down = true;
+            st.restarting = false;
+            st.live.take()
+        };
+        if let Some(live) = live {
+            let _ = Self::write_to(&live, &json!({"id": 0, "method": "app:shutdown"}));
+            if let Ok(mut child) = live.child.lock() {
+                for _ in 0..30 {
+                    if child.try_wait().ok().flatten().is_some() { return; }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
     }
 }
 
 #[tauri::command]
 async fn rpc(method: String, params: Option<Value>, broker: tauri::State<'_, Arc<Broker>>) -> Result<Value, String> {
-    broker.request(&method, params.unwrap_or(Value::Null)).await
+    broker.inner().request(&method, params.unwrap_or(Value::Null)).await
+}
+
+#[tauri::command]
+fn backend_status(broker: tauri::State<'_, Arc<Broker>>) -> BackendStatus {
+    broker.status()
+}
+
+#[tauri::command]
+async fn restart_broker(broker: tauri::State<'_, Arc<Broker>>) -> Result<BackendStatus, String> {
+    broker.inner().restart_manual().await
 }
 
 #[tauri::command]
@@ -138,9 +497,27 @@ fn crypt(value: &str, decrypt: bool) -> Result<String, String> {
     if decrypt { String::from_utf8(bytes).map_err(|_| "Credential is not UTF-8".into()) } else { Ok(STANDARD.encode(bytes)) }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn aes_gcm_crypt(key: &[u8], prefix: &str, value: &str, decrypt: bool) -> Result<String, String> {
+    use aes_gcm::{Aes256Gcm, Nonce, aead::{Aead, AeadCore, KeyInit, OsRng}};
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "Invalid vault key")?;
+    if decrypt {
+        let payload = value.strip_prefix(prefix).ok_or("Credential belongs to another operating system; use encrypted sharing to import it")?;
+        let bytes = STANDARD.decode(payload).map_err(|_| "Invalid encrypted credential")?;
+        if bytes.len() < 28 { return Err("Invalid encrypted credential".into()); }
+        let plaintext = cipher.decrypt(Nonce::from_slice(&bytes[..12]), &bytes[12..]).map_err(|_| "Unable to decrypt the saved credential")?;
+        String::from_utf8(plaintext).map_err(|_| "Credential is not UTF-8".into())
+    } else {
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let ciphertext = cipher.encrypt(&nonce, value.as_bytes()).map_err(|_| "Unable to encrypt credential")?;
+        let mut bytes = nonce.to_vec(); bytes.extend(ciphertext);
+        Ok(format!("{}{}", prefix, STANDARD.encode(bytes)))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn crypt(value: &str, decrypt: bool) -> Result<String, String> {
-    use aes_gcm::{Aes256Gcm, Nonce, aead::{Aead, AeadCore, KeyInit, OsRng}};
+    use aes_gcm::{Aes256Gcm, aead::{KeyInit, OsRng}};
     use security_framework::passwords::{get_generic_password, set_generic_password};
     const SERVICE: &str = "io.github.clascheurduturfu.aiusage";
     const ACCOUNT: &str = "vault-aes256-v1";
@@ -161,23 +538,64 @@ fn crypt(value: &str, decrypt: bool) -> Result<String, String> {
     }
     let mut key = slot.as_ref().unwrap().clone();
     drop(slot);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "Invalid Keychain vault key")?;
+    let result = aes_gcm_crypt(&key, "mac-v1:", value, decrypt);
     key.fill(0);
-    if decrypt {
-        let payload = value.strip_prefix("mac-v1:").ok_or("Credential belongs to another operating system; use encrypted sharing to import it")?;
-        let bytes = STANDARD.decode(payload).map_err(|_| "Invalid encrypted credential")?;
-        if bytes.len() < 28 { return Err("Invalid encrypted credential".into()); }
-        let plaintext = cipher.decrypt(Nonce::from_slice(&bytes[..12]), &bytes[12..]).map_err(|_| "Unable to decrypt the saved credential")?;
-        String::from_utf8(plaintext).map_err(|_| "Credential is not UTF-8".into())
-    } else {
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let ciphertext = cipher.encrypt(&nonce, value.as_bytes()).map_err(|_| "Unable to encrypt credential")?;
-        let mut bytes = nonce.to_vec(); bytes.extend(ciphertext);
-        Ok(format!("mac-v1:{}", STANDARD.encode(bytes)))
-    }
+    result
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn decode_linux_vault_key(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.len() == 32 { return Ok(bytes); }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid vault key in Linux Secret Service")?;
+    let decoded = STANDARD.decode(text.trim()).map_err(|_| "Invalid vault key in Linux Secret Service")?;
+    if decoded.len() != 32 { return Err("Invalid vault key length in Linux Secret Service".into()); }
+    Ok(decoded)
+}
+
+#[cfg(target_os = "linux")]
+fn crypt(value: &str, decrypt: bool) -> Result<String, String> {
+    use aes_gcm::{Aes256Gcm, aead::{KeyInit, OsRng}};
+    use secret_service::{blocking::SecretService, EncryptionType};
+    const SERVICE: &str = "io.github.clascheurduturfu.aiusage";
+    const ACCOUNT: &str = "vault-aes256-v1";
+    // One Secret Service read per app run; serialized so concurrent calls share one unlock prompt.
+    static VAULT_KEY: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+    let mut slot = VAULT_KEY.lock().map_err(|_| "Secret Service vault key unavailable")?;
+    if slot.is_none() {
+        let ss = SecretService::connect(EncryptionType::Dh)
+            .map_err(|_| "Linux Secret Service is unavailable. Ensure GNOME Keyring or KWallet is running and unlocked.")?;
+        let attrs = HashMap::from([("service", SERVICE), ("account", ACCOUNT)]);
+        let found = ss.search_items(attrs.clone())
+            .map_err(|_| "Could not read Linux Secret Service. Unlock your login keyring, then retry.")?;
+        let key = if let Some(item) = found.unlocked.first() {
+            decode_linux_vault_key(item.get_secret().map_err(|_| "Could not read AI Usage vault key from Linux Secret Service")?)?
+        } else if let Some(item) = found.locked.first() {
+            item.unlock().map_err(|_| "Unlock your Linux keyring to access AI Usage credentials")?;
+            decode_linux_vault_key(item.get_secret().map_err(|_| "Could not read AI Usage vault key from Linux Secret Service")?)?
+        } else if !decrypt {
+            let collection = ss.get_default_collection()
+                .map_err(|_| "No default keyring collection is available in Linux Secret Service")?;
+            if collection.is_locked().unwrap_or(false) {
+                collection.unlock().map_err(|_| "Unlock your Linux keyring to save AI Usage credentials")?;
+            }
+            let key = Aes256Gcm::generate_key(OsRng).to_vec();
+            let encoded = STANDARD.encode(&key);
+            collection.create_item("AI Usage vault key", attrs, encoded.as_bytes(), true, "text/plain")
+                .map_err(|_| "Linux Secret Service could not save AI Usage credentials. Unlock your login keyring, then retry Import or Sign in.")?;
+            key
+        } else {
+            return Err("Unlock or initialize your Linux keyring to access AI Usage credentials".into());
+        };
+        *slot = Some(key);
+    }
+    let mut key = slot.as_ref().unwrap().clone();
+    drop(slot);
+    let result = aes_gcm_crypt(&key, "linux-v1:", value, decrypt);
+    key.fill(0);
+    result
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn crypt(_value: &str, _decrypt: bool) -> Result<String, String> {
     Err("Native keychain support is required for this platform".into())
 }
@@ -265,7 +683,7 @@ fn desktop_policy(method: &str, value: &str) -> Result<Value, String> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn desktop_policy(_method: &str, _value: &str) -> Result<Value, String> { Err("Claude Desktop policy adapter is Windows-only".into()) }
+fn desktop_policy(_method: &str, _value: &str) -> Result<Value, String> { Err("Claude Desktop policy adapter is only available on Windows and macOS".into()) }
 
 #[cfg(windows)]
 fn desktop_with_elevation(method: &str, value: &str) -> Result<Value, String> {
@@ -301,6 +719,11 @@ fn desktop_with_elevation(method: &str, value: &str) -> Result<Value, String> { 
 fn profile_directory() -> std::path::PathBuf {
     if let Some(profile) = std::env::args().find_map(|a| a.strip_prefix("--profile=").map(str::to_owned)) { return profile.into(); }
     if cfg!(target_os = "macos") { return std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support/AI Usage"); }
+    if cfg!(target_os = "linux") {
+        let base = std::env::var("XDG_DATA_HOME").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty() && std::path::Path::new(v).is_absolute()).map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
+        return base.join("ai-usage");
+    }
     std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("AI Usage for Windows")
 }
 
@@ -394,39 +817,149 @@ fn open_window(app: &tauri::AppHandle) {
     }
 }
 
+const POPOVER_WIDTH: f64 = 404.0;
+const POPOVER_MIN_HEIGHT: f64 = 240.0;
+const POPOVER_MAX_HEIGHT: f64 = 588.0;
+const POPOVER_DEFAULT_HEIGHT: f64 = 440.0;
+const POPOVER_IDLE_REAP_SECS: u64 = 60;
+
+#[derive(Clone, Copy)]
+struct PopoverAnchor {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PopoverOpenPayload {
+    generation: u64,
+    caret_x: f64,
+    placement: &'static str,
+}
+
 #[derive(Default)]
 struct PopoverState(Mutex<PopoverTracker>);
 
-#[derive(Default)]
 struct PopoverTracker {
     generation: u64,
+    visible: bool,
     closing: bool,
-    last_blur_close: Option<std::time::Instant>,
+    reap_token: u64,
+    last_blur_close: Option<Instant>,
+    last_anchor: Option<PopoverAnchor>,
+    caret_x: f64,
+    placement: &'static str,
+    logical_height: f64,
 }
 
-fn destroy_popover_if_current(app: &tauri::AppHandle, generation: u64) {
-    let popover = app.state::<PopoverState>();
-    let mut state = popover.0.lock().unwrap();
-    if state.generation != generation { return; }
-    state.closing = false;
-    drop(state);
-    if let Some(window) = app.get_webview_window("quota-popover") { let _ = window.destroy(); }
+impl Default for PopoverTracker {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            visible: false,
+            closing: false,
+            reap_token: 0,
+            last_blur_close: None,
+            last_anchor: None,
+            caret_x: POPOVER_WIDTH * 0.5,
+            placement: "top",
+            logical_height: POPOVER_DEFAULT_HEIGHT,
+        }
+    }
+}
+
+fn anchor_from_tray(position: tauri::PhysicalPosition<f64>, rect: Option<tauri::Rect>, scale: f64) -> PopoverAnchor {
+    if let Some(r) = rect {
+        let p = r.position.to_physical::<f64>(scale);
+        let s = r.size.to_physical::<f64>(scale);
+        if s.width > 0.0 && s.height > 0.0 {
+            return PopoverAnchor { x: p.x, y: p.y, width: s.width, height: s.height };
+        }
+    }
+    PopoverAnchor { x: position.x, y: position.y, width: 0.0, height: 0.0 }
+}
+
+fn place_popover_window(window: &WebviewWindow, anchor: PopoverAnchor, height: f64) -> (f64, &'static str) {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let width_px = POPOVER_WIDTH * scale;
+    let height_px = height * scale;
+    let center_x = anchor.x + anchor.width * 0.5;
+    let center_y = anchor.y + anchor.height * 0.5;
+
+    let monitor = window.available_monitors().unwrap_or_default().into_iter().find(|m| {
+        let p = m.position(); let s = m.size();
+        center_x >= p.x as f64 && center_x < (p.x as i64 + s.width as i64) as f64
+            && center_y >= p.y as f64 && center_y < (p.y as i64 + s.height as i64) as f64
+    }).or_else(|| window.current_monitor().ok().flatten());
+
+    let (mut x, mut y, placement) = if let Some(ref m) = monitor {
+        let p = m.position(); let s = m.size();
+        let from_top = center_y < p.y as f64 + s.height as f64 * 0.5;
+        let x0 = center_x - width_px * 0.5;
+        let y0 = if from_top {
+            anchor.y + anchor.height + 1.0 * scale
+        } else {
+            anchor.y - height_px - 1.0 * scale
+        };
+        let margin = 6.0 * scale;
+        let right = (p.x as f64 + s.width as f64 - width_px - margin).max(p.x as f64 + margin);
+        let bottom = (p.y as f64 + s.height as f64 - height_px - margin).max(p.y as f64 + margin);
+        (x0.clamp(p.x as f64 + margin, right), y0.clamp(p.y as f64 + margin, bottom), if from_top { "top" } else { "bottom" })
+    } else {
+        (center_x - width_px * 0.5, anchor.y + anchor.height + 2.0 * scale, "top")
+    };
+    if !x.is_finite() { x = 0.0; }
+    if !y.is_finite() { y = 0.0; }
+    let _ = window.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    // Caret offset in logical coordinates relative to the popover window (14px horizontal stage inset).
+    let caret_x = ((center_x - x) / scale).clamp(36.0, POPOVER_WIDTH - 36.0);
+    (caret_x, placement)
+}
+
+fn hide_popover_if_current(app: &tauri::AppHandle, generation: u64) {
+    let reap_token = {
+        let popover = app.state::<PopoverState>();
+        let mut state = popover.0.lock().unwrap();
+        if state.generation != generation { return; }
+        state.closing = false;
+        state.visible = false;
+        state.reap_token += 1;
+        state.reap_token
+    };
+    if let Some(window) = app.get_webview_window("quota-popover") { let _ = window.hide(); }
+    // Keep the WebView warm briefly for instant 120Hz repeat opens, then destroy it to reclaim all RAM.
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(POPOVER_IDLE_REAP_SECS)).await;
+        let should_reap = {
+            let popover = handle.state::<PopoverState>();
+            let state = popover.0.lock().unwrap();
+            state.reap_token == reap_token && !state.visible && !state.closing
+        };
+        if should_reap {
+            if let Some(window) = handle.get_webview_window("quota-popover") {
+                let _ = window.destroy();
+            }
+        }
+    });
 }
 
 fn begin_close_popover(app: &tauri::AppHandle, from_blur: bool) {
     let generation = {
         let popover = app.state::<PopoverState>();
         let mut state = popover.0.lock().unwrap();
-        if from_blur { state.last_blur_close = Some(std::time::Instant::now()); }
-        if state.closing { return; }
+        if from_blur { state.last_blur_close = Some(Instant::now()); }
+        if state.closing || !state.visible { return; }
         state.closing = true;
         state.generation
     };
     let _ = app.emit_to("quota-popover", "popover:closing", generation);
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
-        destroy_popover_if_current(&handle, generation);
+        tokio::time::sleep(Duration::from_millis(190)).await;
+        hide_popover_if_current(&handle, generation);
     });
 }
 
@@ -437,16 +970,52 @@ fn open_dashboard(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn popover_anchor(app: tauri::AppHandle) -> PopoverOpenPayload {
+    let popover = app.state::<PopoverState>();
+    let state = popover.0.lock().unwrap();
+    PopoverOpenPayload {
+        generation: state.generation,
+        caret_x: state.caret_x,
+        placement: state.placement,
+    }
+}
+
+#[tauri::command]
 fn show_popover(app: tauri::AppHandle, generation: u64) {
     let should_show = {
         let popover = app.state::<PopoverState>();
-        let state = popover.0.lock().unwrap();
-        state.generation == generation && !state.closing
+        let mut state = popover.0.lock().unwrap();
+        if state.generation == generation && !state.closing && !state.visible {
+            state.visible = true;
+            true
+        } else {
+            false
+        }
     };
     if should_show {
         if let Some(window) = app.get_webview_window("quota-popover") {
             let _ = window.show();
             let _ = window.set_focus();
+        }
+    }
+}
+
+#[tauri::command]
+fn resize_popover(app: tauri::AppHandle, generation: u64, height: f64) {
+    if !height.is_finite() { return; }
+    let clamped = height.clamp(POPOVER_MIN_HEIGHT, POPOVER_MAX_HEIGHT);
+    let anchor = {
+        let popover = app.state::<PopoverState>();
+        let mut state = popover.0.lock().unwrap();
+        if state.generation != generation || state.closing { return; }
+        if (clamped - state.logical_height).abs() < 1.5 { return; }
+        state.logical_height = clamped;
+        state.last_anchor
+    };
+    if let Some(window) = app.get_webview_window("quota-popover") {
+        let _ = window.set_size(tauri::LogicalSize::new(POPOVER_WIDTH, clamped));
+        if let Some(anchor) = anchor {
+            let _ = place_popover_window(&window, anchor, clamped);
         }
     }
 }
@@ -458,136 +1027,279 @@ fn hide_popover(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn finish_close_popover(app: tauri::AppHandle, generation: u64) {
-    destroy_popover_if_current(&app, generation);
+    hide_popover_if_current(&app, generation);
 }
 
-fn toggle_popover(app: &tauri::AppHandle, position: tauri::PhysicalPosition<f64>) {
-    let generation = {
+fn toggle_popover(app: &tauri::AppHandle, position: tauri::PhysicalPosition<f64>, rect: Option<tauri::Rect>) {
+    enum Action {
+        Close,
+        Ignore,
+        Reuse(WebviewWindow, u64, f64),
+        Create(u64, f64),
+    }
+
+    let action = {
         let popover = app.state::<PopoverState>();
         let mut state = popover.0.lock().unwrap();
-        if let Some(window) = app.get_webview_window("quota-popover") {
-            if !state.closing && window.is_visible().unwrap_or(false) {
-                drop(state);
-                drop(popover);
-                begin_close_popover(app, false);
-                return;
-            }
-            if state.closing { return; }
-            let _ = window.destroy();
-        } else if state.last_blur_close.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(280)) {
+        if state.last_blur_close.is_some_and(|t| t.elapsed() < Duration::from_millis(220)) {
             state.last_blur_close = None;
-            return;
+            Action::Ignore
+        } else if let Some(window) = app.get_webview_window("quota-popover") {
+            if !state.closing && state.visible && window.is_visible().unwrap_or(false) {
+                Action::Close
+            } else {
+                // Cancel any pending close or idle reap and reopen smoothly in place.
+                state.generation += 1;
+                state.closing = false;
+                state.visible = true;
+                state.reap_token += 1;
+                state.last_blur_close = None;
+                Action::Reuse(window, state.generation, state.logical_height)
+            }
+        } else {
+            state.generation += 1;
+            state.closing = false;
+            state.visible = false;
+            state.reap_token += 1;
+            state.last_blur_close = None;
+            Action::Create(state.generation, state.logical_height)
         }
-        state.generation += 1;
-        state.closing = false;
-        state.last_blur_close = None;
-        state.generation
     };
-    let url = format!("index.html?popover=1&gen={}", generation);
-    if let Ok(window) = WebviewWindowBuilder::new(app, "quota-popover", WebviewUrl::App(url.into()))
-        .title("AI Usage · Capacity").inner_size(414.0, 608.0).decorations(false).resizable(false)
-        .transparent(true).shadow(false).always_on_top(true).skip_taskbar(true).visible(false).build() {
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let width = 414.0;
-        let height = 608.0;
-        let mut x = position.x - (width * 0.5) * scale;
-        let mut y = position.y + 6.0 * scale;
-        if let Some(monitor) = window.available_monitors().unwrap_or_default().iter().find(|m| {
-            let p = m.position(); let s = m.size(); position.x >= p.x as f64 && position.x < (p.x as i64 + s.width as i64) as f64 && position.y >= p.y as f64 && position.y < (p.y as i64 + s.height as i64) as f64
-        }) {
-            let p = monitor.position(); let s = monitor.size();
-            let right = (p.x as f64 + s.width as f64 - width * scale - 2.0).max(p.x as f64 + 2.0);
-            let bottom = (p.y as f64 + s.height as f64 - height * scale - 2.0).max(p.y as f64 + 2.0);
-            x = x.clamp(p.x as f64 + 2.0, right); y = y.clamp(p.y as f64 + 2.0, bottom);
+
+    match action {
+        Action::Ignore => {}
+        Action::Close => begin_close_popover(app, false),
+        Action::Reuse(window, generation, height) => {
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let anchor = anchor_from_tray(position, rect, scale);
+            let (caret_x, placement) = place_popover_window(&window, anchor, height);
+            {
+                let popover = app.state::<PopoverState>();
+                let mut state = popover.0.lock().unwrap();
+                state.last_anchor = Some(anchor);
+                state.caret_x = caret_x;
+                state.placement = placement;
+            }
+            let _ = window.show();
+            let _ = window.set_focus();
+            let _ = app.emit_to("quota-popover", "popover:open", PopoverOpenPayload { generation, caret_x, placement });
         }
-        let _ = window.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            show_popover(handle, generation);
-        });
+        Action::Create(generation, height) => {
+            let initial_url = format!("index.html?popover=1&gen={}", generation);
+            if let Ok(window) = WebviewWindowBuilder::new(app, "quota-popover", WebviewUrl::App(initial_url.into()))
+                .title("AI Usage · Capacity").inner_size(POPOVER_WIDTH, height).decorations(false).resizable(false)
+                .transparent(true).shadow(false).always_on_top(true).skip_taskbar(true).visible(false)
+                .visible_on_all_workspaces(true).build() {
+                let scale = window.scale_factor().unwrap_or(1.0);
+                let anchor = anchor_from_tray(position, rect, scale);
+                let (caret_x, placement) = place_popover_window(&window, anchor, height);
+                {
+                    let popover = app.state::<PopoverState>();
+                    let mut state = popover.0.lock().unwrap();
+                    state.last_anchor = Some(anchor);
+                    state.caret_x = caret_x;
+                    state.placement = placement;
+                }
+                // Fallback reveal only if the webview takes unexpectedly long to hydrate.
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    show_popover(handle, generation);
+                });
+            }
+        }
     }
 }
 
-fn start_broker(app: &tauri::AppHandle) -> Result<Arc<Broker>, Box<dyn std::error::Error>> {
-    let resource = app.path().resource_dir()?;
-    let exe_dir = std::env::current_exe()?.parent().unwrap().to_owned();
+#[cfg(target_os = "linux")]
+fn stage_binary(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let bytes = std::fs::read(source)?;
+    if std::fs::read(destination).ok().as_deref() == Some(bytes.as_slice()) {
+        let _ = std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755));
+        return Ok(());
+    }
+    if let Some(parent) = destination.parent() { std::fs::create_dir_all(parent)?; }
+    let temp = destination.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&temp, &bytes)?;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(temp, destination)
+}
+
+#[cfg(target_os = "linux")]
+fn find_executable(name: &str) -> Option<std::path::PathBuf> {
+    let candidate = std::path::Path::new(name);
+    if candidate.is_absolute() { return candidate.is_file().then(|| candidate.to_path_buf()); }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var).map(|dir| dir.join(name)).find(|p| p.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn launch_linux_terminal(script: &str) -> Result<(), String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(term) = std::env::var("TERMINAL") {
+        if !term.trim().is_empty() { candidates.push(term.trim().to_owned()); }
+    }
+    candidates.extend([
+        "x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal",
+        "mate-terminal", "tilix", "alacritty", "kitty", "wezterm", "foot", "xterm",
+    ].into_iter().map(str::to_owned));
+    let Some(terminal) = candidates.into_iter().find_map(|c| find_executable(&c)) else {
+        return Err("No supported Linux terminal emulator was found (set $TERMINAL or install gnome-terminal/konsole/xterm)".into());
+    };
+    let name = terminal.file_name().and_then(|v| v.to_str()).unwrap_or("");
+    let mut cmd = Command::new(&terminal);
+    match name {
+        "gnome-terminal" | "gnome-terminal.wrapper" | "mate-terminal" | "tilix" => { cmd.args(["--", script]); }
+        "wezterm" => { cmd.args(["start", "--", script]); }
+        "kitty" | "foot" => { cmd.arg(script); }
+        _ => { cmd.args(["-e", script]); }
+    }
+    for var in ["APPIMAGE", "APPDIR", "ARGV0", "OWD"] { cmd.env_remove(var); }
+    if let Ok(ld) = std::env::var("LD_LIBRARY_PATH") {
+        let clean: Vec<_> = ld.split(':').filter(|p| !p.is_empty() && !p.starts_with("/tmp/.mount_")).collect();
+        if clean.is_empty() { cmd.env_remove("LD_LIBRARY_PATH"); } else { cmd.env("LD_LIBRARY_PATH", clean.join(":")); }
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|_| "Unable to open terminal emulator".to_string())?;
+    std::thread::spawn(move || { let _ = child.wait(); });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart(app: &tauri::AppHandle, enable: bool) -> Result<(), String> {
+    if let Some(appimage) = std::env::var("APPIMAGE").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty() && std::path::Path::new(v).is_file()) {
+        let config_dir = std::env::var("XDG_CONFIG_HOME").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty() && std::path::Path::new(v).is_absolute()).map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
+        let desktop_file = config_dir.join("autostart/io.github.clascheurduturfu.aiusage.desktop");
+        let _ = app.autolaunch().disable();
+        if enable {
+            std::fs::create_dir_all(desktop_file.parent().unwrap()).map_err(|e| e.to_string())?;
+            let escaped = appimage.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
+            let entry = format!("[Desktop Entry]\nType=Application\nVersion=1.0\nName=AI Usage\nComment=AI Usage and agent endpoint manager\nExec=\"{}\" --hidden\nStartupNotify=false\nTerminal=false\n", escaped);
+            std::fs::write(&desktop_file, entry).map_err(|e| e.to_string())?;
+        } else {
+            let _ = std::fs::remove_file(&desktop_file);
+        }
+        return Ok(());
+    }
+    let result = if enable { app.autolaunch().enable() } else { app.autolaunch().disable() };
+    result.map_err(|e| e.to_string())
+}
+
+fn fallback_popover_position(app: &tauri::AppHandle) -> tauri::PhysicalPosition<f64> {
+    if let Ok(Some(m)) = app.primary_monitor() {
+        let p = m.position(); let s = m.size();
+        return tauri::PhysicalPosition::new(p.x as f64 + s.width as f64 * 0.5, p.y as f64 + 48.0);
+    }
+    tauri::PhysicalPosition::new(240.0, 48.0)
+}
+
+fn build_broker_command(app: &tauri::AppHandle) -> Result<Command, String> {
+    let resource = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_dir = exe.parent().ok_or("Executable folder unavailable")?.to_owned();
     let mut node = exe_dir.join(if cfg!(windows) { "aiu-node.exe" } else { "aiu-node" });
     let mut script = resource.join("backend/broker.mjs");
     if cfg!(debug_assertions) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        if !node.exists() { node = root.join(if cfg!(windows) { "binaries/aiu-node-x86_64-pc-windows-msvc.exe" } else if cfg!(target_arch = "aarch64") { "binaries/aiu-node-aarch64-apple-darwin" } else { "binaries/aiu-node-x86_64-apple-darwin" }); }
+        if !node.exists() {
+            node = root.join(if cfg!(windows) {
+                "binaries/aiu-node-x86_64-pc-windows-msvc.exe"
+            } else if cfg!(target_os = "linux") {
+                if cfg!(target_arch = "aarch64") { "binaries/aiu-node-aarch64-unknown-linux-gnu" } else { "binaries/aiu-node-x86_64-unknown-linux-gnu" }
+            } else if cfg!(target_arch = "aarch64") {
+                "binaries/aiu-node-aarch64-apple-darwin"
+            } else {
+                "binaries/aiu-node-x86_64-apple-darwin"
+            });
+        }
         if !script.exists() { script = root.join("../out/backend/broker.mjs"); }
     }
     let mut command = Command::new(node);
-    let directory = profile_directory(); std::fs::create_dir_all(&directory)?;
-    let diagnostic = std::fs::File::create(directory.join("broker-startup.log"))?;
+    let directory = profile_directory();
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let _ = archive_startup_log(&directory);
+    let diagnostic = std::fs::File::create(directory.join("broker-startup.log")).map_err(|e| e.to_string())?;
     command.arg(runtime_path(script)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::from(diagnostic));
     for arg in std::env::args().skip(1) {
         if let Some(profile) = arg.strip_prefix("--profile=") { command.env("AIU_PROFILE", profile); }
         if arg == "--offline" { command.env("AIU_OFFLINE", "1"); }
     }
     command.env("AIU_VERSION", env!("CARGO_PKG_VERSION"));
-    command.env("AIU_HOST_EXE", runtime_path(std::env::current_exe()?));
-    if sandboxed_install(&runtime_path(std::env::current_exe()?)) { command.env("AIU_SANDBOXED_INSTALL", "1"); }
+    command.env("AIU_HOST_EXE", runtime_path(exe.clone()));
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(appimage) = std::env::var("APPIMAGE").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty() && std::path::Path::new(v).is_file()) {
+            command.env("AIU_HOST_EXE", &appimage);
+            let bundled_mcp = exe_dir.join("aiu-mcp");
+            if bundled_mcp.is_file() {
+                let staged_mcp = directory.join("bin/aiu-mcp");
+                if stage_binary(&bundled_mcp, &staged_mcp).is_ok() { command.env("AIU_MCP_EXE", staged_mcp); }
+            }
+        }
+    }
+    if sandboxed_install(&runtime_path(exe)) { command.env("AIU_SANDBOXED_INSTALL", "1"); }
     #[cfg(target_os = "macos")] {
         let old = std::env::var("PATH").unwrap_or_default();
         let home = std::env::var("HOME").unwrap_or_default();
         command.env("PATH", format!("{}:/opt/homebrew/bin:/usr/local/bin:{}/.local/bin:{}/.cargo/bin:{}", exe_dir.display(), home, home, old));
     }
+    #[cfg(target_os = "linux")] {
+        let old = std::env::var("PATH").unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut parts = vec![exe_dir.display().to_string()];
+        if !home.is_empty() { parts.push(format!("{}/.local/bin", home)); parts.push(format!("{}/.cargo/bin", home)); }
+        parts.extend(["/usr/local/bin".into(), "/snap/bin".into()]);
+        if !old.is_empty() { parts.push(old); }
+        command.env("PATH", parts.join(":"));
+    }
     #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
-    let mut child = command.spawn()?;
-    let stdout = child.stdout.take().unwrap();
-    let broker = Arc::new(Broker { input: Mutex::new(child.stdin.take().unwrap()), child: Mutex::new(child), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1) });
-    let cloned = broker.clone();
-    let app = app.clone();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break; };
-            let Ok(frame) = serde_json::from_str::<Value>(&line) else { continue; };
-            if let Some(native_id) = frame.get("nativeId").cloned() {
-                // Native work (Keychain, elevation helpers, notifications) runs on its own thread:
-                // a Keychain prompt waiting for the user must not hold up every other backend
-                // reply and event behind it, which froze the window.
-                let (cloned, app, frame) = (cloned.clone(), app.clone(), frame.clone());
-                std::thread::spawn(move || {
-                let value = frame["value"].as_str().unwrap_or("");
-                let result = match frame["native"].as_str().unwrap_or("") {
-                    "mcp-supervisor" => serde_json::from_str::<Value>(value).map_err(|_| "Invalid supervisor handshake".to_string()).and_then(|info| { *app.state::<SupervisorControl>().0.lock().map_err(|_| "Supervisor unavailable")?=Some(info); Ok(Value::Null) }),
-                    "protect" => crypt(value, false).map(Value::String),
-                    "unprotect" => crypt(value, true).map(Value::String),
-                    "notify" => app.notification().builder().title("AI Usage").body(value).show().map(|_| Value::Null).map_err(|e| e.to_string()),
-                    "open-url" => app.opener().open_url(value, None::<&str>).map(|_| Value::Null).map_err(|e| e.to_string()),
-                    "launch-terminal" => {
-                        #[cfg(target_os = "macos")]
-                        { Command::new("/usr/bin/open").args(["-a", "Terminal", value]).status().map_err(|_| "Unable to open Terminal".to_string()).and_then(|status| if status.success() { Ok(Value::Null) } else { Err("Unable to open Terminal".into()) }) }
-                        #[cfg(not(target_os = "macos"))]
-                        { Err("Native terminal handoff is macOS-only".into()) }
-                    },
-                    "desktop-read" | "desktop-apply" | "desktop-restore" => desktop_with_elevation(frame["native"].as_str().unwrap(), value),
-                    "autostart" => {
-                        let result = if value == "true" { app.autolaunch().enable() } else { app.autolaunch().disable() };
-                        result.map(|_| Value::Null).map_err(|e| e.to_string())
-                    },
-                    _ => Err("Unknown native operation".into())
-                };
-                let response = match result { Ok(v) => json!({"nativeId": native_id, "result": v}), Err(e) => json!({"nativeId": native_id, "error": e}) };
-                let _ = cloned.send(response);
-                });
-            } else if let Some(event) = frame["event"].as_str() {
-                let _ = app.emit(event, frame.get("data").unwrap_or(&Value::Null));
-                if event == "data:updated" { refresh_tray_quotas(app.clone()); }
-            } else if let Some(id) = frame["id"].as_u64() {
-                if let Some(tx) = cloned.pending.lock().unwrap().remove(&id) {
-                    let result = if let Some(err) = frame["error"].as_str() { Err(err.to_string()) } else { Ok(frame["result"].clone()) };
-                    let _ = tx.send(result);
-                }
+    Ok(command)
+}
+
+fn handle_native_frame(app: &tauri::AppHandle, frame: &Value, native_id: Value) -> Value {
+    let value = frame["value"].as_str().unwrap_or("");
+    let result = match frame["native"].as_str().unwrap_or("") {
+        "mcp-supervisor" => serde_json::from_str::<Value>(value).map_err(|_| "Invalid supervisor handshake".to_string()).and_then(|info| { *app.state::<SupervisorControl>().0.lock().map_err(|_| "Supervisor unavailable")? = Some(info); Ok(Value::Null) }),
+        "protect" => crypt(value, false).map(Value::String),
+        "unprotect" => crypt(value, true).map(Value::String),
+        "notify" => app.notification().builder().title("AI Usage").body(value).show().map(|_| Value::Null).map_err(|e| e.to_string()),
+        "open-url" => app.opener().open_url(value, None::<&str>).map(|_| Value::Null).map_err(|e| e.to_string()),
+        "launch-terminal" => {
+            #[cfg(target_os = "macos")]
+            { Command::new("/usr/bin/open").args(["-a", "Terminal", value]).status().map_err(|_| "Unable to open Terminal".to_string()).and_then(|status| if status.success() { Ok(Value::Null) } else { Err("Unable to open Terminal".into()) }) }
+            #[cfg(target_os = "linux")]
+            { launch_linux_terminal(value).map(|_| Value::Null) }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            { Err("Native terminal handoff is only available on macOS and Linux".into()) }
+        },
+        "desktop-read" | "desktop-apply" | "desktop-restore" => desktop_with_elevation(frame["native"].as_str().unwrap(), value),
+        "autostart" => {
+            #[cfg(target_os = "linux")]
+            { linux_autostart(app, value == "true").map(|_| Value::Null) }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let result = if value == "true" { app.autolaunch().enable() } else { app.autolaunch().disable() };
+                result.map(|_| Value::Null).map_err(|e| e.to_string())
             }
-        }
-        let mut pending = cloned.pending.lock().unwrap();
-        for (_, tx) in pending.drain() { let _ = tx.send(Err("Backend stopped unexpectedly".into())); }
-        let _ = app.emit("backend:error", "Backend stopped unexpectedly");
-    });
+        },
+        "quit-app" => {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                handle.exit(0);
+            });
+            Ok(Value::Null)
+        },
+        _ => Err("Unknown native operation".into())
+    };
+    match result { Ok(v) => json!({"nativeId": native_id, "result": v}), Err(e) => json!({"nativeId": native_id, "error": e}) }
+}
+
+fn start_broker(app: &tauri::AppHandle) -> Result<Arc<Broker>, Box<dyn std::error::Error>> {
+    let broker = Broker::new(app.clone());
+    broker.spawn_now().map_err(std::io::Error::other)?;
     Ok(broker)
 }
 
@@ -653,7 +1365,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::Builder::new().args(["--hidden"]).build())
-        .invoke_handler(tauri::generate_handler![mcp_control, rpc, pick_folder, pick_json_file, open_path, open_dashboard, show_popover, hide_popover, finish_close_popover])
+        .invoke_handler(tauri::generate_handler![mcp_control, rpc, backend_status, restart_broker, pick_folder, pick_json_file, open_path, open_dashboard, popover_anchor, show_popover, resize_popover, hide_popover, finish_close_popover])
         .on_window_event(|window, event| {
             if window.label() == "quota-popover" {
                 if matches!(event, tauri::WindowEvent::Focused(false)) { begin_close_popover(window.app_handle(), true); }
@@ -683,14 +1395,17 @@ fn main() {
             TrayIconBuilder::with_id("main").icon(app.default_window_icon().unwrap().clone()).tooltip(format!("AI Usage v{} · quotas and agent sync", env!("CARGO_PKG_VERSION")))
                 .menu(&menu).show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, position, .. } = event {
-                        #[cfg(target_os = "macos")] toggle_popover(tray.app_handle(), position);
-                        #[cfg(not(target_os = "macos"))] { let _ = position; open_window(tray.app_handle()); }
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, position, rect, .. } = event {
+                        #[cfg(target_os = "macos")] toggle_popover(tray.app_handle(), position, Some(rect));
+                        #[cfg(not(target_os = "macos"))] { let _ = (position, rect); open_window(tray.app_handle()); }
                     }
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => open_window(app),
-                    id if id.starts_with("quota-") => { if let Ok(position) = app.cursor_position() { toggle_popover(app, position); } },
+                    id if id.starts_with("quota-") => {
+                        let position = app.cursor_position().unwrap_or_else(|_| fallback_popover_position(app));
+                        toggle_popover(app, position, None);
+                    },
                     "quit" => app.exit(0),
                     "stop-mcps" | "resume-mcps" => {
                         let action=if event.id.as_ref()=="stop-mcps" { "stop" } else { "resume" };
@@ -722,13 +1437,7 @@ fn main() {
             if let tauri::RunEvent::Reopen { .. } = &event { open_window(app); }
             if let tauri::RunEvent::Exit = event {
                 let broker = app.state::<Arc<Broker>>();
-                let _ = broker.send(json!({"id": 0, "method": "app:shutdown"}));
-                let mut child = broker.child.lock().unwrap();
-                for _ in 0..30 {
-                    if child.try_wait().ok().flatten().is_some() { return; }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                let _ = child.kill(); let _ = child.wait();
+                broker.shutdown();
             }
         });
 }

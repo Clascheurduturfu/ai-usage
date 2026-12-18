@@ -55,8 +55,13 @@ export function CommandPalette({ commands, close, runAction, searchHistory }: {
   const [query, setQuery] = useState('')
   const [index, setIndex] = useState(0)
   const [library, setLibrary] = useState<ManagerSnapshot | null>(null)
-  const input = useRef<HTMLInputElement>(null), list = useRef<HTMLDivElement>(null)
-  useEffect(() => { input.current?.focus(); api().getManager().then(setLibrary, () => setLibrary(null)) }, [])
+  const input = useRef<HTMLInputElement>(null), list = useRef<HTMLDivElement>(null), startedOutside = useRef(false)
+  useEffect(() => {
+    let alive = true
+    input.current?.focus()
+    api().getManager().then(d => { if (alive) setLibrary(d) }, () => { if (alive) setLibrary(null) })
+    return () => { alive = false }
+  }, [])
   const all = useMemo(() => [...commands, ...(library ? libraryCommands(library, (label, work, done) => void runAction(`palette:${label}`, work, done)) : [])], [commands, library, runAction])
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
   const shown = useMemo(() => {
@@ -66,20 +71,21 @@ export function CommandPalette({ commands, close, runAction, searchHistory }: {
     if (query.trim()) result.push({ id: 'history-search', group: 'Usage history', icon: History, label: `Search usage history for “${query.trim()}”`, run: () => searchHistory(query.trim()) })
     return result
   }, [all, words.join(' '), query, searchHistory])
+  const safeIndex = shown.length ? Math.min(index, shown.length - 1) : 0
   useEffect(() => setIndex(0), [query])
-  useEffect(() => { list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' }) }, [index])
+  useEffect(() => { list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' }) }, [safeIndex])
   const run = (command: Command | undefined): void => { if (!command) return; close(); command.run() }
   const onKey = (e: React.KeyboardEvent): void => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); setIndex(i => Math.min(shown.length - 1, i + 1)) }
+    if (e.key === 'ArrowDown') { e.preventDefault(); setIndex(i => Math.min(Math.max(0, shown.length - 1), i + 1)) }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setIndex(i => Math.max(0, i - 1)) }
-    else if (e.key === 'Enter') { e.preventDefault(); run(shown[index]) }
+    else if (e.key === 'Enter') { e.preventDefault(); run(shown[safeIndex]) }
     else if (e.key === 'Escape') { e.preventDefault(); close() }
   }
   let lastGroup = ''
-  return <div className="palette-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) close() }}>
+  return <div className="palette-backdrop" onPointerDown={e => { startedOutside.current = e.target === e.currentTarget }} onClick={e => { if (startedOutside.current && e.target === e.currentTarget) close() }}>
     <div className="palette" role="dialog" aria-modal="true" aria-label="Command palette" onKeyDown={onKey}>
       <label className="palette-input"><Search size={16} aria-hidden="true" />
-        <input ref={input} value={query} onChange={e => setQuery(e.target.value)} placeholder="Go to a page, toggle an MCP or skill, search usage…" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-activedescendant={shown[index] ? `palette-${index}` : undefined} aria-label="Command" />
+        <input ref={input} value={query} onChange={e => setQuery(e.target.value)} placeholder="Go to a page, toggle an MCP or skill, search usage…" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-activedescendant={shown[safeIndex] ? `palette-${safeIndex}` : undefined} aria-label="Command" />
         <kbd>Esc</kbd>
       </label>
       <div className="palette-list" id="palette-list" role="listbox" ref={list}>
@@ -88,8 +94,8 @@ export function CommandPalette({ commands, close, runAction, searchHistory }: {
           lastGroup = command.group
           return <div key={command.id} role="presentation">
             {header && <div className="palette-group" role="presentation">{header}</div>}
-            <div id={`palette-${i}`} role="option" aria-selected={i === index} className={`palette-item ${i === index ? 'active' : ''}`} onMouseMove={() => setIndex(i)} onClick={() => run(command)}>
-              <Icon size={15} aria-hidden="true" /><span className="palette-label">{command.label}</span>{command.hint && <small>{command.hint}</small>}{i === index && <CornerDownLeft size={13} className="palette-enter" aria-hidden="true" />}
+            <div id={`palette-${i}`} role="option" aria-selected={i === safeIndex} className={`palette-item ${i === safeIndex ? 'active' : ''}`} onMouseMove={() => setIndex(i)} onClick={() => run(command)}>
+              <Icon size={15} aria-hidden="true" /><span className="palette-label">{command.label}</span>{command.hint && <small>{command.hint}</small>}{i === safeIndex && <CornerDownLeft size={13} className="palette-enter" aria-hidden="true" />}
             </div>
           </div>
         })}

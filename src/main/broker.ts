@@ -19,8 +19,20 @@ import { redact } from '../../proxies/endpoints'
 import { atomicWrite } from './manager/storage'
 import { ipcPath } from './manager/auth-broker'
 
-const send = (frame: unknown): void => { process.stdout.write(JSON.stringify(frame) + '\n') }
+const send = (frame: unknown): void => {
+  if (process.stdout.destroyed || !process.stdout.writable) return
+  try { process.stdout.write(JSON.stringify(frame) + '\n') } catch { /* host pipe closed */ }
+}
 const event = (name: string): void => send({ event: name })
+const RECOVERABLE_IO_CODES = new Set(['ECONNRESET', 'EPIPE', 'ECANCELED', 'ECONNABORTED', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_PREMATURE_CLOSE'])
+const formatFault = (error: unknown): string => {
+  if (error instanceof Error) return redact(error.stack || error.message)
+  return redact(String(error))
+}
+const logDiagnostic = (kind: string, error: unknown): void => {
+  const line = `[${new Date().toISOString()}] ${kind}: ${formatFault(error)}`
+  try { process.stderr.write(line + '\n') } catch { /* ignore */ }
+}
 let nativeId = 0
 const nativePending = new Map<number, { resolve: (value: string) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>()
 const native = (method: string, value: string): Promise<string> => new Promise((resolve, reject) => {
@@ -34,7 +46,9 @@ const scanner = new Scanner(db, () => getSettings(db), () => event('data:updated
 const updater = new Updater({ installed: APP_VERSION, dataDir: userDataPath(), prefs: { read: () => kvGet<UpdatePrefs>(db, 'update.prefs') ?? null, write: prefs => kvSet(db, 'update.prefs', prefs) },
   notify: () => event('update:updated'), busy: () => manager.activity(),
   // Packaged Windows app: the broker runs on aiu-node.exe next to the relay it must move aside.
-  installDir: process.platform === 'win32' && /^aiu-node/i.test(path.basename(process.execPath)) ? path.dirname(process.execPath) : undefined })
+  installDir: process.platform === 'win32' && /^aiu-node/i.test(path.basename(process.execPath)) ? path.dirname(process.execPath) : undefined,
+  appImage: process.platform === 'linux' && process.env.APPIMAGE ? process.env.APPIMAGE : undefined,
+  exit: async () => { await native('quit-app', '') } })
 const pool = process.env.AIU_POOL || path.join(os.homedir(), '.agents')
 const manager = new ManagerService(pool, userDataPath(), process.env.AIU_HOME || os.homedir(), native, () => event('manager:updated'))
 // The OpenRouter key saved in Settings lives in the manager's encrypted vault.
@@ -55,7 +69,7 @@ async function dispatch(method: string, params: any): Promise<any> {
     case 'settings:set': {
       const old = getSettings(db), next = saveSettings(db, params)
       if (old.launchAtLogin !== next.launchAtLogin) await native('autostart', String(next.launchAtLogin))
-      if (JSON.stringify(old.paths) !== JSON.stringify(next.paths)) { scanner.watch(); void scanner.whenIdle().then(() => scanner.fullScan()) }
+      if (JSON.stringify(old.paths) !== JSON.stringify(next.paths)) { scanner.watch(); void scanner.whenIdle().then(() => scanner.fullScan()).catch(error => manager.log(String(error))) }
       event('data:updated'); return next
     }
     case 'data:overview': return getOverview(db, getSettings(db), scanner.status())
@@ -79,8 +93,8 @@ async function dispatch(method: string, params: any): Promise<any> {
     case 'openrouter:key': {
       await ready
       if (params === null) await manager.vault.delete(OPENROUTER_KEY_REF)
-      else if (params !== undefined) { const key = String(params).trim(), label = await verifyOpenRouterKey(key); await manager.vault.set(OPENROUTER_KEY_REF, key); void quota?.refresh(); return { saved: true, zcode: !!findOpenRouterKey(), label } }
-      if (params === null) void quota?.refresh()
+      else if (params !== undefined) { const key = String(params).trim(), label = await verifyOpenRouterKey(key); await manager.vault.set(OPENROUTER_KEY_REF, key); void quota?.refresh().catch(() => undefined); return { saved: true, zcode: !!findOpenRouterKey(), label } }
+      if (params === null) void quota?.refresh().catch(() => undefined)
       return { saved: manager.vault.refs().includes(OPENROUTER_KEY_REF), zcode: !!findOpenRouterKey() }
     }
     case 'quota:refresh': if (offline) throw new Error('Live quota refresh is disabled in offline mode'); await quota?.refresh(); return getQuotaSnapshot(db)
@@ -92,9 +106,29 @@ async function dispatch(method: string, params: any): Promise<any> {
 }
 async function shutdown(): Promise<void> {
   if (stopping) return; stopping = true
-  scanner.close(); quota?.stop(); await manager.close(); await scanner.whenIdle(); db.close()
+  try {
+    scanner.close(); quota?.stop(); await manager.close(); await scanner.whenIdle(); db.close()
+  } catch (error) {
+    logDiagnostic('shutdown', error)
+  }
   process.exit(0)
 }
+process.stdout.on('error', () => { void shutdown() })
+process.on('unhandledRejection', reason => {
+  logDiagnostic('unhandledRejection', reason)
+  manager.log(`Recovered async error: ${reason instanceof Error ? reason.message : String(reason)}`)
+})
+process.on('uncaughtException', error => {
+  logDiagnostic('uncaughtException', error)
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code && RECOVERABLE_IO_CODES.has(code)) {
+    manager.log(`Recovered stream error (${code}): ${error.message}`)
+    return
+  }
+  // Fatal unexpected exception: exit cleanly so the native shell supervisor can restart the broker.
+  void shutdown()
+  setTimeout(() => process.exit(1), 2000).unref()
+})
 const input = readline.createInterface({ input: process.stdin })
 input.on('line', line => {
   let frame: any
@@ -111,7 +145,7 @@ input.on('close', () => { void shutdown() })
 process.on('SIGTERM', () => { void shutdown() })
 process.on('SIGINT', () => { void shutdown() })
 // One update check shortly after launch (at most daily, if enabled); no polling loop.
-if (!offline) { void updater.cleanup(); setTimeout(() => void updater.checkOnLaunch(), 20_000).unref() }
+if (!offline) { void updater.cleanup().catch(() => undefined); setTimeout(() => void updater.checkOnLaunch().catch(() => undefined), 20_000).unref() }
 void ready.then(() => {
   if (!managerError && !process.env.AIU_PROFILE && !process.env.AIU_HOME) {
     // Re-register at every start: an entry written by an older install path (or from

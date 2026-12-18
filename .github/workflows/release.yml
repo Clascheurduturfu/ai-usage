@@ -2,8 +2,9 @@ name: Publish release
 
 # On demand only. Stable publishes a final version from main; Preview publishes the
 # rolling prerelease from the preview branch. The in-app updater (src/main/updater.ts)
-# relies on this contract: tag v<version>, prerelease flag matching the version, one
-# `AI.Usage_<version>_x64-setup.exe` and one `AI.Usage_<version>_aarch64.dmg` (Tauri's
+# relies on this contract: tag v<version>, prerelease flag matching the version,
+# `AI.Usage_<version>_x64-setup.exe`, `AI.Usage_<version>_aarch64.dmg`,
+# `AI.Usage_<version>_amd64.AppImage` and `AI.Usage_<version>_amd64.deb` (Tauri's
 # "AI Usage_…" with the space GitHub turns into a dot), each with GitHub's SHA-256 asset digest.
 on:
   workflow_dispatch:
@@ -65,6 +66,9 @@ jobs:
           - os: macos-15
             artifact: macos-apple-silicon
             package: src-tauri/target/release/bundle/dmg/*.dmg
+          - os: ubuntu-22.04
+            artifact: linux-x64
+            package: dist-linux/*
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -76,6 +80,11 @@ jobs:
           node-version: '24.14.0'
           cache: npm
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2 xdg-utils file
       - run: npm ci --no-audit --no-fund
       - run: npm test
       - name: Build Windows installer
@@ -84,6 +93,13 @@ jobs:
       - name: Build macOS app and disk image
         if: runner.os == 'macOS'
         run: sh scripts/build-mac.sh
+      - name: Build Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sh scripts/build-linux.sh
+          mkdir -p dist-linux
+          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-linux/
+          cp src-tauri/target/release/bundle/deb/*.deb dist-linux/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-${{ matrix.artifact }}
@@ -115,8 +131,8 @@ jobs:
           set -euo pipefail
           # Names come from the built artifacts and must carry the validated version.
           ls -l packages
-          [ -f "packages/AI Usage_${VERSION}_x64-setup.exe" ] && [ -f "packages/AI Usage_${VERSION}_aarch64.dmg" ] || { echo "::error::Built packages do not match version $VERSION"; exit 1; }
-          [ "$(ls packages | wc -l)" -eq 2 ] || { echo "::error::Expected exactly two packages"; exit 1; }
+          [ -f "packages/AI Usage_${VERSION}_x64-setup.exe" ] && [ -f "packages/AI Usage_${VERSION}_aarch64.dmg" ] && [ -f "packages/AI Usage_${VERSION}_amd64.AppImage" ] && [ -f "packages/AI Usage_${VERSION}_amd64.deb" ] || { echo "::error::Built packages do not match version $VERSION"; exit 1; }
+          [ "$(ls packages | wc -l)" -eq 4 ] || { echo "::error::Expected exactly four packages"; exit 1; }
           # GitHub turns the space in an asset name into a dot, so upload them under that name already.
           for f in packages/*; do mv "$f" "packages/$(basename "$f" | tr ' ' '.')"; done
           (cd packages && sha256sum * > ../SHA256SUMS && cat ../SHA256SUMS)
@@ -145,7 +161,7 @@ jobs:
             const releases = require("./releases.json"), v = process.env.VERSION, stable = process.env.CHANNEL === "stable"
             const r = releases.find(x => x.tag_name === "v" + v)
             if (!r || r.draft || r.prerelease === stable) throw new Error("published release not visible with the right channel flag")
-            for (const name of [`AI.Usage_${v}_x64-setup.exe`, `AI.Usage_${v}_aarch64.dmg`]) {
+            for (const name of [`AI.Usage_${v}_x64-setup.exe`, `AI.Usage_${v}_aarch64.dmg`, `AI.Usage_${v}_amd64.AppImage`, `AI.Usage_${v}_amd64.deb`]) {
               const a = r.assets.find(x => x.name === name)
               if (!a || !/^sha256:[0-9a-f]{64}$/.test(a.digest ?? "")) throw new Error(`${name} missing or without a digest`)
             }

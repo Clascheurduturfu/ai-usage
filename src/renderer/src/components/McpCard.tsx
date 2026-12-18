@@ -15,8 +15,17 @@ export function McpCard({ server: s, data, act, busy, edit, prepare, localLaunch
   server: McpRecord; data: ManagerSnapshot; act: Action; busy: boolean; edit(server: McpRecord): void
   prepare(names: string[]): void; localLaunch(name: string): void; help(name: string): void
 }): React.ReactElement {
-  const [menu, setMenu] = useState(false), [confirmRemove, setConfirmRemove] = useState(false)
+  const [menu, setMenu] = useState(false), [flipUp, setFlipUp] = useState(false), [confirmRemove, setConfirmRemove] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+  const toggleMenu = (): void => {
+    setMenu(open => {
+      if (!open && menuRef.current) {
+        const rect = menuRef.current.getBoundingClientRect()
+        setFlipUp(rect.bottom + 280 > window.innerHeight)
+      }
+      return !open
+    })
+  }
   useEffect(() => {
     if (!menu) { setConfirmRemove(false); return }
     const close = (e: MouseEvent | KeyboardEvent): void => { if (e instanceof KeyboardEvent ? e.key === 'Escape' : !menuRef.current?.contains(e.target as Node)) setMenu(false) }
@@ -57,8 +66,8 @@ export function McpCard({ server: s, data, act, busy, edit, prepare, localLaunch
       <div className="mcp-actions">
         {enabled && status.primary && <Btn variant={status.tone === 'error' || status.tone === 'warn' || status.primary === 'manage' ? 'primary' : 'default'} disabled={busy} onClick={() => run(status.primary!)}>{PRIMARY_LABEL[status.primary]}</Btn>}
         <div className="mcp-menu" ref={menuRef}>
-          <button className="icon-btn" aria-label={`More actions for ${s.name}`} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(open => !open)}><MoreHorizontal size={16} /></button>
-          {menu && <div className="mcp-menu-list" role="menu">
+          <button className="icon-btn" aria-label={`More actions for ${s.name}`} aria-haspopup="menu" aria-expanded={menu} onClick={toggleMenu}><MoreHorizontal size={16} /></button>
+          {menu && <div className={`mcp-menu-list${flipUp ? ' flip-up' : ''}`} role="menu">
             {remote && managed && !publicServer && status.primary !== 'signIn' && status.primary !== 'reconnect' && item(credentialSaved ? 'Reconnect (new sign-in)' : 'Sign in', () => void act(() => api().loginMcp(s.name)))}
             {remote && managed && !publicServer && credentialSaved && item('Sign out on this device', () => void act(() => api().logoutMcp(s.name), 'Sign-in removed from this device'))}
             {remote && (managed ? item('Let clients connect directly', () => void setManaged(false)) : null)}

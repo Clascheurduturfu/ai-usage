@@ -59,6 +59,8 @@ export function packagePattern(platform: string, arch: string): RegExp | null {
   if (platform === 'win32' && arch === 'x64') return /_x64-setup\.exe$/i
   if (platform === 'darwin' && arch === 'arm64') return /_aarch64\.dmg$/i
   if (platform === 'darwin' && arch === 'x64') return /_x64\.dmg$/i
+  if (platform === 'linux' && arch === 'x64') return /_amd64\.AppImage$/i
+  if (platform === 'linux' && arch === 'arm64') return /_aarch64\.AppImage$/i
   return null
 }
 
@@ -112,6 +114,10 @@ export interface UpdaterOptions {
   now?: () => number
   /** Windows install folder of the packaged app; its running relays are moved aside before installing. */
   installDir?: string
+  /** Linux AppImage file path when running inside an AppImage bundle. */
+  appImage?: string
+  /** Closes the host application cleanly so an external updater can replace and relaunch it. */
+  exit?: () => Promise<void> | void
 }
 
 /** Relay executables that coding clients keep running while AI Usage itself is closed. */
@@ -159,7 +165,12 @@ export class Updater {
     const saved = options.prefs.read()
     this.prefs = { channel: saved?.channel === 'preview' ? 'preview' : 'stable', autoCheck: saved?.autoCheck !== false, lastCheck: saved?.lastCheck }
   }
-  private installKind(): UpdateStatus['installKind'] { return this.platform === 'win32' ? 'installer' : this.platform === 'darwin' ? 'disk-image' : 'manual' }
+  private installKind(): UpdateStatus['installKind'] {
+    if (this.platform === 'win32') return 'installer'
+    if (this.platform === 'darwin') return 'disk-image'
+    if (this.platform === 'linux' && this.options.appImage) return 'installer'
+    return 'manual'
+  }
   status(): UpdateStatus {
     const s = this.selected
     return { channel: this.prefs.channel, autoCheck: this.prefs.autoCheck, installed: this.options.installed, repository: this.repo,
@@ -233,7 +244,8 @@ export class Updater {
     try {
       const directory = await this.staging()
       // Our own file name: release-controlled text never names a path or reaches a command line.
-      file = path.join(directory, `AI-Usage-${selected.version.replace(/[^0-9A-Za-z.-]/g, '')}${this.platform === 'win32' ? '-setup.exe' : '.dmg'}`)
+      const ext = this.platform === 'win32' ? '-setup.exe' : this.platform === 'darwin' ? '.dmg' : '.AppImage'
+      file = path.join(directory, `AI-Usage-${selected.version.replace(/[^0-9A-Za-z.-]/g, '')}${ext}`)
       let url = new URL(`${API}/repos/${this.repo}/releases/assets/${selected.asset.id}`), response: Response | undefined
       for (let hop = 0; hop < 6; hop++) {
         response = await this.http(url, { headers: this.headers('application/octet-stream'), redirect: 'manual', signal: AbortSignal.timeout(30 * 60_000) })
@@ -262,6 +274,7 @@ export class Updater {
       } finally { await handle.close() }
       if (received !== selected.asset.size) throw new Error('The download is incomplete; check again')
       if (hash.digest('hex') !== selected.sha256) throw new Error('The package does not match its published SHA-256 checksum; it was discarded')
+      if (this.platform === 'linux') await fs.chmod(file, 0o755)
       this.file = file; this.progress = { received, total: received }
       this.set('ready', this.platform === 'darwin' ? 'Verified. Opening the disk image lets you replace AI Usage in Applications.' : 'Verified. Install closes AI Usage, updates it and opens it again.')
     } catch (error) {
@@ -287,7 +300,12 @@ export class Updater {
     let restore: (() => Promise<void>) | undefined
     try {
       if (kind === 'installer' && this.options.installDir) restore = await moveRunningRelays(this.options.installDir)
-      await (this.options.launch ?? launchPackage)(file, kind)
+      if (!this.options.launch && this.platform === 'linux' && this.options.appImage) {
+        await installLinuxAppImage(file, this.options.appImage)
+        await this.options.exit?.()
+      } else {
+        await (this.options.launch ?? launchPackage)(file, kind)
+      }
     } catch (error) {
       await restore?.()
       this.set('error', `Could not start the installer: ${(error as Error).message}`)
@@ -295,6 +313,34 @@ export class Updater {
     if (kind === 'disk-image') this.set('ready', 'Disk image opened. Replace AI Usage in Applications, then reopen it.')
     return this.status()
   }
+}
+
+/**
+ * Linux AppImage: atomically replace the running .AppImage in its directory, spawn a detached
+ * helper waiting for the host process to exit, and let the host exit so single-instance unlocks.
+ */
+export async function installLinuxAppImage(downloadedFile: string, targetAppImage: string): Promise<void> {
+  const staged = `${targetAppImage}.new-${randomUUID().slice(0, 8)}`
+  try {
+    await fs.copyFile(downloadedFile, staged)
+    await fs.chmod(staged, 0o755)
+    await fs.rename(staged, targetAppImage)
+  } catch (error) {
+    await fs.rm(staged, { force: true }).catch(() => undefined)
+    throw error
+  }
+  await fs.rm(path.dirname(downloadedFile), { recursive: true, force: true }).catch(() => undefined)
+  const env: NodeJS.ProcessEnv = { ...process.env, AIU_PARENT_PID: String(process.ppid), AIU_APPIMAGE: targetAppImage }
+  for (const name of ['APPIMAGE', 'APPDIR', 'ARGV0', 'OWD']) delete env[name]
+  if (env.LD_LIBRARY_PATH) {
+    const clean = env.LD_LIBRARY_PATH.split(':').filter(p => p && !p.startsWith('/tmp/.mount_'))
+    if (clean.length) env.LD_LIBRARY_PATH = clean.join(':')
+    else delete env.LD_LIBRARY_PATH
+  }
+  const child = spawn('/bin/sh', ['-c', 'while kill -0 "$AIU_PARENT_PID" 2>/dev/null; do sleep 0.2; done; exec "$AIU_APPIMAGE"'], {
+    env, detached: true, stdio: 'ignore'
+  })
+  child.unref()
 }
 
 /**

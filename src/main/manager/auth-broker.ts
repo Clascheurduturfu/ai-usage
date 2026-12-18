@@ -41,7 +41,7 @@ export class McpAuthBroker {
   private publicClients = new Map<string, { client: Client; transport: StreamableHTTPClientTransport; sockets: Set<net.Socket>; active: number; lastUsed: number }>()
   private publicStarting = new Map<string, Promise<void>>()
   private isolatedPublic = new Set<string>()
-  private publicTimer = setInterval(() => { for (const [name, entry] of this.publicClients) if (!entry.active && Date.now() - entry.lastUsed > 10 * 60_000) { this.publicClients.delete(name); this.clients.delete(entry.client); void entry.client.close() } }, 30_000).unref()
+  private publicTimer = setInterval(() => { for (const [name, entry] of this.publicClients) if (!entry.active && Date.now() - entry.lastUsed > 10 * 60_000) { this.publicClients.delete(name); this.clients.delete(entry.client); void entry.client.close().catch(() => undefined) } }, 30_000).unref()
   private locks = new Map<string, Promise<unknown>>()
   private refreshFailures = new Map<string, { text: string; since: number }>()
   private recordRefreshFailure(name: string, text: string): void { const previous = this.refreshFailures.get(name); this.refreshFailures.set(name, { text, since: previous?.text === text ? previous.since : Date.now() }) }
@@ -171,8 +171,9 @@ export class McpAuthBroker {
     if (Object.keys(server.headers ?? {}).some(k => k.toLowerCase() === 'authorization')) { this.setStatus(name, 'Uses configured authorization header'); this.notify(); return }
     if ([...this.callbacks.values()].some(v => v.name === name)) throw new Error('A sign-in is already pending for this MCP')
     if (!this.callback) {
-      const callback = http.createServer((req, res) => { void this.finish(req, res) })
-      await new Promise<void>((resolve, reject) => { callback.once('error', reject); callback.listen(43819, '127.0.0.1', resolve) })
+      const callback = http.createServer((req, res) => { void this.finish(req, res).catch(() => { try { if (!res.headersSent) res.writeHead(500); res.end() } catch { /* ignore */ } }) })
+      await new Promise<void>((resolve, reject) => { callback.once('error', reject); callback.listen(43819, '127.0.0.1', () => { callback.off('error', reject); resolve() }) })
+      callback.on('error', () => undefined)
       this.callback = callback
     }
     const state = randomUUID(), provider = this.provider(name, true, state), url = new URL(server.url)
@@ -214,7 +215,8 @@ export class McpAuthBroker {
             if (Object.keys(client.getServerCapabilities() ?? {}).some(key => !POOLABLE_CAPABILITIES.has(key))) { this.isolatedPublic.add(name); await client.close().catch(() => undefined); return }
             const entry = { client, transport, sockets: new Set<net.Socket>(), active: 0, lastUsed: Date.now() }
             this.publicClients.set(name, entry); this.clients.add(client)
-            client.onclose = () => { if (this.publicClients.get(name) !== entry) return; this.publicClients.delete(name); for (const s of entry.sockets) s.destroy() }
+            client.onerror = () => undefined
+            client.onclose = () => { if (this.publicClients.get(name) !== entry) return; this.publicClients.delete(name); this.clients.delete(client); for (const s of entry.sockets) s.destroy() }
           } catch (error) { await client.close().catch(() => undefined); throw error }
         })()
         this.publicStarting.set(name, opening)
@@ -247,7 +249,7 @@ export class McpAuthBroker {
       // Every response to the client passes here: internal compact-mode requests are
       // answered privately, tool lists are measured, and tool calls are counted.
       let compact = false, toolCache: any[] | undefined
-      const internal = new Map<string, { resolve(value: any): void }>(), listIds = new Set<string>(), callIds = new Map<string, string>()
+      const internal = new Map<string, { resolve(value: any): void; reject(error: Error): void }>(), listIds = new Set<string>(), callIds = new Map<string, string>()
       const reply = (value: any): void => {
         const key = value && value.id !== undefined && value.id !== null && !value.method ? String(value.id) : undefined
         if (key && internal.has(key)) { const pending = internal.get(key)!; internal.delete(key); pending.resolve(value); return }
@@ -272,6 +274,7 @@ export class McpAuthBroker {
         const headerAuth = Object.keys(spec.headers ?? {}).some(k => k.toLowerCase() === 'authorization')
         const nextTransport = new StreamableHTTPClientTransport(new URL(spec.url), { ...(!isPublicMcp(spec.url) && !headerAuth ? { authProvider: this.provider(serverName!) } : {}), requestInit: { headers: spec.headers ?? {} }, fetch: this.remoteFetch(serverName!) })
         try { await next.connect(nextTransport) } catch (error) { await next.close().catch(() => undefined); remoteLost = true; throw error }
+        next.onerror = () => { if (client === next) remoteLost = true }
         next.onclose = () => { this.clients.delete(next); if (client === next) remoteLost = true }
         next.fallbackNotificationHandler = async notification => { reply(notification) }
         this.clients.add(next); client = next; transport = nextTransport; remoteLost = false
@@ -279,7 +282,7 @@ export class McpAuthBroker {
       const internalRequest = async (request: { method: string; params?: any }): Promise<any> => {
         if (local) {
           const id = 'aiu-internal-' + randomUUID()
-          const response = new Promise<any>(resolve => internal.set(id, { resolve }))
+          const response = new Promise<any>((resolve, reject) => internal.set(id, { resolve, reject }))
           try { await local.send({ jsonrpc: '2.0', id, ...request }) } catch (error) { internal.delete(id); throw error }
           const value = await response
           if (value.error) throw new Error(value.error.message)
@@ -357,7 +360,7 @@ export class McpAuthBroker {
               // openRemote assigns these; control-flow narrowing cannot see closure writes.
               const opened = client as Client | undefined, openedTransport = transport as StreamableHTTPClientTransport | undefined
               if (!opened || !openedTransport) throw new Error('Remote MCP did not open')
-              if (socket.destroyed) { if (!shared) await opened.close(); return }
+              if (socket.destroyed) { if (!shared) await opened.close().catch(() => undefined); return }
               this.sessions.set(socket, { name: serverName!, kind: 'remote' }); this.notify()
               const remote = opened.getServerCapabilities() ?? {}, capabilities = Object.fromEntries(Object.entries(remote).filter(([key]) => ['tools', 'resources', 'prompts', 'logging', 'completions'].includes(key)))
               reply({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: openedTransport.protocolVersion ?? msg.params.protocolVersion, capabilities, serverInfo: opened.getServerVersion() ?? { name: serverName, version: '1' } } }); return
@@ -382,8 +385,9 @@ export class McpAuthBroker {
             finally { controllers.delete(String(msg.id)) }
           } catch (e) {
             const error = e as any
-            if (frame.server || frame.workspace) { if (frame.message?.id !== undefined) reply({ jsonrpc: '2.0', id: frame.message.id, error: { code: typeof error.code === 'number' ? error.code : -32000, message: this.vault.redact(error.message) } }) }
-            else reply({ id: frame.id, error: this.vault.redact(error.message) })
+            const message = this.vault.redact(error instanceof Error ? error.message : String(error?.message ?? error))
+            if (frame.server || frame.workspace) { if (frame.message?.id !== undefined) reply({ jsonrpc: '2.0', id: frame.message.id, error: { code: typeof error?.code === 'number' ? error.code : -32000, message } }) }
+            else reply({ id: frame.id, error: message })
           }
         }
         // Sessions own their execution queues; unrelated clients never share a tool lock.
@@ -394,25 +398,31 @@ export class McpAuthBroker {
           if (queued >= 16 || this.localRuntime.queued >= 64 || this.localRuntime.queuedBytes + bytes > 16 * 1024 * 1024) { if (frame.message?.id !== undefined) reply({ jsonrpc: '2.0', id: frame.message.id, error: { code: -32000, message: 'MCP queue is full; wait or Stop this MCP' } }); return }
           queuedIds.add(String(frame.message?.id))
           queued++; this.localRuntime.queued++; this.localRuntime.queuedBytes += bytes
-          const next = connectionQueue.catch(() => undefined).then(async () => { queuedIds.delete(String(frame.message?.id)); queued--; this.localRuntime.queued--; this.localRuntime.queuedBytes -= bytes; if (!socket.destroyed) await run() })
+          const next = connectionQueue.catch(() => undefined).then(async () => { queuedIds.delete(String(frame.message?.id)); queued--; this.localRuntime.queued--; this.localRuntime.queuedBytes -= bytes; if (!socket.destroyed) await run() }).catch(() => undefined)
           connectionQueue = next
         }
       })
       socket.once('close', () => {
         void dispatch('workspace:disconnect', sessionId).catch(() => undefined)
         for (const controller of controllers.values()) controller.abort()
+        for (const pending of internal.values()) pending.reject(new Error('MCP client disconnected'))
+        internal.clear()
         lines.close(); this.sockets.delete(socket); this.sessions.delete(socket); this.notify()
         if (local) {
-          const closing = local.close(); this.closingTransports.add(closing)
+          // Swallow teardown errors (e.g. ECONNRESET from supervisor during shutdown) so
+          // a disconnecting coding client can never raise an unhandled rejection and crash the broker.
+          const closing = local.close().catch(() => undefined)
+          this.closingTransports.add(closing)
           void closing.finally(() => this.closingTransports.delete(closing))
         }
-        if (client) { if (shared) { const entry = this.publicClients.get(serverName!); entry?.sockets.delete(socket); if (entry) entry.lastUsed = Date.now() } else { this.clients.delete(client); void client.close() } }
+        if (client) { if (shared) { const entry = this.publicClients.get(serverName!); entry?.sockets.delete(socket); if (entry) entry.lastUsed = Date.now() } else { this.clients.delete(client); void client.close().catch(() => undefined) } }
       })
     })
-    await new Promise<void>((resolve, reject) => { this.server!.once('error', reject); this.server!.listen(ipcPath(this.store.pool), resolve) })
+    await new Promise<void>((resolve, reject) => { this.server!.once('error', reject); this.server!.listen(ipcPath(this.store.pool), () => { this.server!.off('error', reject); resolve() }) })
+    this.server.on('error', () => undefined)
     if (process.platform !== 'win32') await fs.chmod(address, 0o600)
   }
-  stopSessions(name: string): void { for (const [server, entry] of this.publicClients) if (name === '*' || server === name) { this.publicClients.delete(server); void entry.client.close() }; for (const [socket, session] of this.sessions) if ((name === '*' || session.name === name) && session.kind === 'remote') socket.destroy() }
+  stopSessions(name: string): void { for (const [server, entry] of this.publicClients) if (name === '*' || server === name) { this.publicClients.delete(server); this.clients.delete(entry.client); void entry.client.close().catch(() => undefined) }; for (const [socket, session] of this.sessions) if ((name === '*' || session.name === name) && session.kind === 'remote') socket.destroy() }
   async close(): Promise<void> {
     clearInterval(this.publicTimer)
     for (const pending of this.callbacks.values()) clearTimeout(pending.timer)

@@ -65,9 +65,11 @@ export async function claudeDesktopOpen(configPath: string): Promise<boolean> {
     await handle.close(); return false
   }
   if (process.platform === 'darwin') return new Promise(resolve => execFile('pgrep', ['-f', '/Claude\\.app/Contents/MacOS/Claude$'], error => resolve(!error)))
+  if (process.platform === 'linux') return new Promise(resolve => execFile('pgrep', ['-u', String(process.getuid?.() ?? ''), '-f', '(?:^|/)claude-desktop(?:\\s|$)|AnthropicClaude|/opt/Claude/'], error => resolve(!error)))
   return false
 }
 const stable = (v: any): string => JSON.stringify(v, (_key, value) => value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value)
+const jsonOrEmpty = (text: string | null | undefined): string => text?.trim() ? text : '{}'
 async function contents(file: FileChange): Promise<string | null> { if (!file.encoding) return readText(file.file); try { return (await fs.readFile(file.file)).toString('base64') } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e } }
 async function writeChange(file: FileChange, value: string | null, mode?: number): Promise<void> { if (value === null) await fs.rm(file.file, { force: true }); else { await atomicWrite(file.file, file.encoding ? Buffer.from(value, 'base64') : value); if (mode !== undefined) await fs.chmod(file.file, mode) } }
 export class SyncEngine {
@@ -88,7 +90,7 @@ export class SyncEngine {
     const profile = this.store.config.profiles.find(p => p.id === this.store.config.activeProfiles.antigravity)
     const off = new Set(this.store.config.disabledMcp ?? [])
     const selected = names.filter(name => !off.has(name) && (!profile || profile.mcpNames.includes(name)))
-    const configured = parseJson(await readText(path.join(this.home, '.gemini/config/mcp_config.json')) ?? '{}')?.mcpServers ?? {}
+    const configured = parseJson(jsonOrEmpty(await readText(path.join(this.home, '.gemini/config/mcp_config.json'))))?.mcpServers ?? {}
     const device = await new McpPreparation(this.store, this.home).statuses()
     const reported = new Map(live.servers.map(server => [server.name, server]))
     const servers = selected.map(name => {
@@ -108,10 +110,18 @@ export class SyncEngine {
   async agents(): Promise<AgentInfo[]> {
     const supported = definitions
     return Promise.all(supported.map(async ([id, name, relative, skillControl]) => {
-      const configPath = process.platform === 'darwin' && id === 'claude-desktop' ? path.join(this.home, 'Library/Application Support/Claude/claude_desktop_config.json') : this.clientFile(id, relative)
+      const configPath = id === 'claude-desktop' && process.platform !== 'win32'
+        ? path.join(this.home, process.platform === 'darwin' ? 'Library/Application Support/Claude/claude_desktop_config.json' : '.config/Claude/claude_desktop_config.json')
+        : this.clientFile(id, relative)
       // The CLI or desktop app being installed counts too, before either has written its folder.
       const surfaces = this.home === os.homedir() ? detectSurfaces(id) : []
-      const nativeApp =id === 'antigravity' && (await Promise.all((process.platform === 'darwin' ? [...['Antigravity.app', 'Antigravity IDE.app'].flatMap(name => [path.join('/Applications', name), path.join(this.home, 'Applications', name)]), path.join(this.home, '.gemini/antigravity'), path.join(this.home, '.gemini/antigravity-cli')] : [path.join(this.home, 'AppData/Local/Programs/Antigravity'), path.join(this.home, '.gemini/antigravity')]).map(file => fs.access(file).then(() => true, () => false)))).some(Boolean)
+      const nativeApp = id === 'antigravity' && (await Promise.all((
+        process.platform === 'darwin'
+          ? [...['Antigravity.app', 'Antigravity IDE.app'].flatMap(name => [path.join('/Applications', name), path.join(this.home, 'Applications', name)]), path.join(this.home, '.gemini/antigravity'), path.join(this.home, '.gemini/antigravity-cli')]
+          : process.platform === 'linux'
+            ? ['/snap/antigravity/current', '/usr/share/antigravity', '/opt/antigravity', '/opt/Antigravity', path.join(this.home, '.config/Antigravity'), path.join(this.home, '.gemini/antigravity'), path.join(this.home, '.gemini/antigravity-cli')]
+            : [path.join(this.home, 'AppData/Local/Programs/Antigravity'), path.join(this.home, '.gemini/antigravity')]
+      ).map(file => fs.access(file).then(() => true, () => false)))).some(Boolean)
       const installed = !!await readText(configPath) || nativeApp || surfaces.some(s => s.detected) || await fs.access(path.dirname(configPath)).then(() => true, () => false)
       return { id, name, configPath, installed, skillControl, restartRequired: true, endpointSupport: ['claude', 'codex', 'opencode', 'claude-desktop'].includes(id), surfaces,
         note: NOTES[id] ?? (id === 'antigravity' ? 'Shared skills are copied to the native global skills folder. Restart after sync.' : skillControl === 'shared' ? 'Reads the shared skill library. Individual exclusions are not guaranteed by this client.' : skillControl === 'none' ? 'Skills are managed by the client separately.' : undefined) }
@@ -137,6 +147,18 @@ export class SyncEngine {
     }
   }
   private ledgerPath(): string { return path.join(this.store.data, 'sync-ledger.json') }
+  /**
+   * Skill files are compared by hash only; storing base64 binary assets in `baselines`
+   * bloated sync-ledger.json to 65+ MB on machines with media-bearing skills.
+   */
+  private pruneSkillBaselines(ledger: Ledger): void {
+    if (!ledger.baselines) return
+    const norm = (value: string): string => process.platform === 'win32' ? value.toLowerCase() : value
+    const roots = SKILL_TARGET_ROOTS.map(rel => norm(path.join(this.home, rel) + path.sep))
+    for (const key of Object.keys(ledger.baselines)) {
+      if (roots.some(root => norm(key).startsWith(root))) delete ledger.baselines[key]
+    }
+  }
   private async baseline(file: string, ledger: Ledger): Promise<string | undefined> {
     if (ledger.baselines?.[file] !== undefined) return ledger.baselines[file]
     // Older ledgers recorded only hashes. Recover their exact managed bytes from
@@ -150,7 +172,7 @@ export class SyncEngine {
     // DeepSeek Harness: only the marked block is AI Usage's; the rest of the YAML patch is the user's.
     if (/\.ya?ml$/.test(file)) return stable({ mcp: dshOwnedServers(text) })
     if (!/\.(json|toml)$/.test(file)) return text
-    const doc: any = file.endsWith('.toml') ? parseToml(text) : parseJson(text)
+    const doc: any = file.endsWith('.toml') ? parseToml(text) : (parseJson(jsonOrEmpty(text)) ?? {})
     const skills = new Set((await this.store.skills()).map(s => s.name))
     const select = (v: any, keys: Set<string>): any => Object.fromEntries(Object.entries(v ?? {}).filter(([k]) => keys.has(k)))
     // Mistral Vibe lists servers as an array of tables keyed by `name`.
@@ -198,7 +220,7 @@ export class SyncEngine {
           if (bytes.length > 8 * 1024 * 1024 || total > 64 * 1024 * 1024) throw new Error(`${client} skill sync exceeds 64 MiB or 8 MiB per file`)
           const change: FileChange = { file: target, before: null, after: bytes.toString('base64'), encoding: 'base64', target: `${client} skills` }
           change.before = await contents(change); wanted.add(target)
-          if (process.platform === 'darwin' && /\.(sh|command)$/.test(entry.name)) {
+          if ((process.platform === 'darwin' || process.platform === 'linux') && /\.(sh|command)$/.test(entry.name)) {
             const targetStat = await fs.stat(target).catch(() => null)
             change.beforeMode = targetStat ? targetStat.mode & 0o777 : undefined
             if (change.before === null) change.beforeMode = undefined
@@ -301,7 +323,7 @@ export class SyncEngine {
       if (agent.id === 'claude') await this.materializeSkills(skillsOff, ledger, files, warnings, '.claude/skills', 'Claude Code')
       if (agent.id === 'antigravity') {
         await this.materializeSkills(skillsOff, ledger, files, warnings)
-        if (process.platform === 'darwin' && await fs.access(path.join(this.home, '.gemini/antigravity-cli')).then(() => true, () => false)) await this.materializeSkills(skillsOff, ledger, files, warnings, '.gemini/antigravity-cli/skills')
+        if ((process.platform === 'darwin' || process.platform === 'linux') && await fs.access(path.join(this.home, '.gemini/antigravity-cli')).then(() => true, () => false)) await this.materializeSkills(skillsOff, ledger, files, warnings, '.gemini/antigravity-cli/skills')
         await this.antigravityInstructions(profile, wantFor, installedIds.has('gemini'), files, warnings)
       }
       const selected = profile ? new Set(profile.mcpNames) : new Set(names)
@@ -319,7 +341,7 @@ export class SyncEngine {
       const toml = agent.id === 'codex' || agent.id === 'mistral'
       const errors: import('jsonc-parser').ParseError[] = []
       let doc: any
-      try { doc = toml ? parseToml(text ?? '') : parseJson(text ?? '{}', errors, { allowTrailingComma: true }) }
+      try { doc = toml ? parseToml(text ?? '') : parseJson(jsonOrEmpty(text), errors, { allowTrailingComma: true }) }
       catch { errors.push({ error: 1, offset: 0, length: 0 }) }
       if (errors.length || !doc || typeof doc !== 'object' || Array.isArray(doc)) { unread.push(...ledger.names); warnings.push(`${agent.name}: cannot parse ${agent.configPath}; kept this client's files unchanged`); continue }
       const section = toml ? 'mcp_servers' : agent.id === 'opencode' ? 'mcp' : 'mcpServers'
@@ -383,7 +405,8 @@ export class SyncEngine {
         if (text === null && !doc.mcp_servers && !doc.disabled_skills) continue
         after = stringifyToml(doc) + '\n'
       } else {
-        after = applyEdits(text ?? '{}', modify(text ?? '{}', agent.id === 'zcode' ? ['mcp', 'servers'] : [section], servers, { formattingOptions: { insertSpaces: true, tabSize: 2 } }))
+        const jsonSource = jsonOrEmpty(text)
+        after = applyEdits(jsonSource, modify(jsonSource, agent.id === 'zcode' ? ['mcp', 'servers'] : [section], servers, { formattingOptions: { insertSpaces: true, tabSize: 2 } }))
         if (agent.id === 'gemini' && (profile || skillsOff.length || doc.skills?.disabled)) { const shared = new Set((await this.store.skills()).map(s => s.name)); after = applyEdits(after, modify(after, ['skills', 'disabled'], [...(doc.skills?.disabled ?? []).filter((name: string) => !shared.has(name)), ...skillsOff], { formattingOptions: { insertSpaces: true, tabSize: 2 } })) }
         if (agent.id === 'opencode' && (profile || skillsOff.length || doc.permission?.skill)) {
           const permission = { ...(doc.permission?.skill ?? {}) }
@@ -424,7 +447,7 @@ export class SyncEngine {
         const toml = f.file.endsWith('.toml')
         try {
           planned = !/\.(json|toml|ya?ml)$/.test(f.file) ? describeTextEdits(f.before ?? '', f.after, 'plan')
-            : describeOwnedEdits(await this.owned(f.before ?? (toml ? '' : '{}'), f.file, managed), await this.owned(f.after, f.file, managed), 'plan')
+            : describeOwnedEdits(await this.owned(toml ? (f.before ?? '') : jsonOrEmpty(f.before), f.file, managed), await this.owned(f.after, f.file, managed), 'plan')
         } catch { planned = undefined }
         if (planned && !planned.length) planned = ['Only formatting of AI Usage’s own entries changes; nothing you would notice']
       }
@@ -461,7 +484,11 @@ export class SyncEngine {
     const waiting = preview.files.filter(f => !skip.has(f.file) && f.waitFor).map(f => f.file)
     const held = preview.dto.changes.filter(c => c.conflict && skip.has(c.path)).map(c => c.path)
     const conflicts = preview.dto.changes.filter(c => c.conflict && !skip.has(c.path) && !overwrite.has(c.path) && !(replaceInstructions && c.target.endsWith(' instructions'))).map(c => c.path)
-    for (const file of files) if (await contents(file) !== file.before || (file.beforeMode !== undefined && ((await fs.stat(file.file)).mode & 0o777) !== file.beforeMode)) conflicts.push(file.file)
+    for (const file of files) {
+      const current = await contents(file)
+      const stat = file.beforeMode !== undefined ? await fs.stat(file.file).catch(() => null) : null
+      if (current !== file.before || (file.beforeMode !== undefined && (!stat || (stat.mode & 0o777) !== file.beforeMode))) conflicts.push(file.file)
+    }
     if (conflicts.length) return { changed: 0, conflicts: [...new Set(conflicts)], warnings: ['Files changed outside the manager. Review and adopt their current state before retrying.'] }
     // Globally disabled skills leave the shared folder, so clients that scan it stop seeing them.
     preview.dto.warnings.push(...await this.store.placeSkills(this.store.config.disabledSkills ?? []))
@@ -474,7 +501,15 @@ export class SyncEngine {
     await this.pruneEmptySkillDirs(files.filter(f => f.after === null).map(f => f.file))
     const ledger: Ledger = JSON.parse(await readText(this.ledgerPath()) ?? '{"hashes":{},"names":[]}')
     ledger.baselines ??= {}
-    for (const file of files) { if (file.after === null) { delete ledger.hashes[file.file]; delete ledger.baselines[file.file] } else { ledger.hashes[file.file] = hash(file.after); ledger.baselines[file.file] = file.after } }
+    this.pruneSkillBaselines(ledger)
+    for (const file of files) {
+      if (file.after === null) { delete ledger.hashes[file.file]; delete ledger.baselines[file.file] }
+      else {
+        ledger.hashes[file.file] = hash(file.after)
+        if (!file.encoding) ledger.baselines[file.file] = file.after
+        else delete ledger.baselines[file.file]
+      }
+    }
     // Track what this sync actually wrote: the master as previewed, plus any removed name that a
     // file not written this time (skipped, unchanged-on-error or unreadable) still lists.
     const written = new Set(files.map(f => f.file)), kept = [...preview.lingering].filter(([file]) => !written.has(file)).flatMap(([, names]) => names)
@@ -511,7 +546,13 @@ export class SyncEngine {
     if (!preview || Date.now() - preview.dto.createdAt > 600_000) throw new Error('Preview expired; preview again')
     const ledger: Ledger = JSON.parse(await readText(this.ledgerPath()) ?? '{"hashes":{},"names":[]}')
     ledger.baselines ??= {}
-    for (const change of preview.files.filter(f => preview.dto.changes.some(c => c.path === f.file && c.conflict))) { const text = await contents(change) ?? ''; ledger.hashes[change.file] = hash(text); ledger.baselines[change.file] = text }
+    this.pruneSkillBaselines(ledger)
+    for (const change of preview.files.filter(f => preview.dto.changes.some(c => c.path === f.file && c.conflict))) {
+      const text = await contents(change) ?? ''
+      ledger.hashes[change.file] = hash(text)
+      if (!change.encoding) ledger.baselines[change.file] = text
+      else delete ledger.baselines[change.file]
+    }
     await atomicWrite(this.ledgerPath(), JSON.stringify(ledger)); return this.preview()
   }
   async restore(id: string): Promise<SyncResult> {
@@ -519,7 +560,11 @@ export class SyncEngine {
     const files: FileChange[] = JSON.parse(await readText(path.join(this.store.data, 'backups', id + '.json')) ?? 'null')
     if (!files) throw new Error('Backup not found')
     const conflicts: string[] = []
-    for (const file of files) if (await contents(file) !== file.after || (file.afterMode !== undefined && ((await fs.stat(file.file)).mode & 0o777) !== file.afterMode)) conflicts.push(file.file)
+    for (const file of files) {
+      const current = await contents(file)
+      const stat = file.afterMode !== undefined ? await fs.stat(file.file).catch(() => null) : null
+      if (current !== file.after || (file.afterMode !== undefined && (!stat || (stat.mode & 0o777) !== file.afterMode))) conflicts.push(file.file)
+    }
     if (conflicts.length) return { changed: 0, conflicts, warnings: ['Restore refused because files have newer edits'] }
     const restored: FileChange[] = []
     try { for (const file of files) { restored.push(file); await writeChange(file, file.before, file.beforeMode) } }

@@ -98,7 +98,7 @@ async function refreshCodexTokens(auth: CodexAuth): Promise<CodexAuth> {
 async function chatgptFetch(url: string, accessToken: string, accountId: string | undefined): Promise<Response> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${accessToken}`,
-    'User-Agent': 'ai-usage-for-windows'
+    'User-Agent': 'ai-usage'
   }
   if (accountId) headers['chatgpt-account-id'] = accountId
   return fetch(url, { headers, signal: AbortSignal.timeout(15_000) })
@@ -283,7 +283,7 @@ export async function fetchMistralPlan(root: string, db: DB): Promise<MistralPla
     if (key) {
       const res = await fetch(MISTRAL_WHOAMI_URL, {
         signal: AbortSignal.timeout(15_000),
-        headers: { Authorization: `Bearer ${key}`, 'User-Agent': 'ai-usage-for-windows' }
+        headers: { Authorization: `Bearer ${key}`, 'User-Agent': 'ai-usage' }
       })
       if (res.ok) {
         const data = (await res.json()) as { plan_type?: string; plan_name?: string }

@@ -4,7 +4,7 @@ Report vulnerabilities through [GitHub private vulnerability reporting](https://
 
 ## Data and credentials
 
-Usage history is stored locally. Saved endpoint keys and app-managed OAuth credentials use current-user DPAPI on Windows and a Keychain-protected encryption key on macOS. Custom MCP environment/header secrets remain in local client/registry configuration; the ntfy settings token is stored with local settings. Those device files must not be committed or attached to issues. These protections do not replace operating-system account security.
+Usage history is stored locally. Saved endpoint keys and app-managed OAuth credentials use current-user DPAPI on Windows, a Keychain-protected encryption key on macOS, and a Secret Service-protected encryption key (GNOME Keyring or KWallet) on Linux. Custom MCP environment/header secrets remain in local client/registry configuration; the ntfy settings token is stored with local settings. Those device files must not be committed or attached to issues. These protections do not replace operating-system account security.
 
 Encrypted Sharing intentionally includes saved endpoint API keys, local connection keys and portable OAuth credentials. Anyone with both the encrypted file and its passphrase can import them. Use a strong unique passphrase and a folder shared only with trusted devices or people. A provider can still expire or revoke a grant.
 

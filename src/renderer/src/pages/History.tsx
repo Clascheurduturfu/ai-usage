@@ -21,6 +21,7 @@ export default function HistoryPage(): React.ReactElement {
   const [data, setData] = useState<HistoryDTO | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [retryCount, setRetryCount] = useState(0)
   const searchRef = useRef<HTMLInputElement>(null)
   useEffect(() => { searchRef.current?.focus() }, [])
   useEffect(() => {
@@ -31,9 +32,9 @@ export default function HistoryPage(): React.ReactElement {
     let cancelled = false
     setLoading(true)
     void api().getHistory(filter).then((d) => { if (!cancelled) { setData(d); setError(null) } })
-      .catch((e) => { if (!cancelled) setError(String(e)) }).finally(() => { if (!cancelled) setLoading(false) })
+      .catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)) }).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [filter, version])
+  }, [filter, version, retryCount])
   const change = (patch: Partial<HistoryFilter>): void => setFilter((f) => ({ ...f, ...patch, offset: 0 }))
   const exportRows = async (): Promise<void> => {
     const rows: SessionRow[] = []
@@ -58,7 +59,7 @@ export default function HistoryPage(): React.ReactElement {
       <select aria-label="Sort sessions" value={filter.sort} onChange={(e) => change({ sort: e.target.value as HistoryFilter['sort'] })}><option value="recent">Most recent</option><option value="tokens">Most tokens</option><option value="cost">Highest est. cost</option></select>
     </div>
     <Panel className="table-panel"><div className="table-meta"><strong>{data ? `${fmtCount(data.total)} sessions` : 'Loading sessions…'}</strong><span>Totals cover the selected period</span></div>
-      {error ? <EmptyState title="Couldn’t load usage" hint={error} /> : loading ? <LoadingRows rows={8} /> : !data?.total ? <EmptyState icon={<History size={22} />} title="No matching sessions" hint="Try another search, a longer time period or a different tool." /> : <Table rows={data.sessions} columns={[
+      {error ? <EmptyState title="Couldn’t load usage" hint={error} action={<Btn onClick={() => setRetryCount(n => n + 1)}>Retry</Btn>} /> : loading ? <LoadingRows rows={8} /> : !data?.total ? <EmptyState icon={<History size={22} />} title="No matching sessions" hint="Try another search, a longer time period or a different tool." /> : <Table rows={data.sessions} columns={[
         { key: 'project', label: 'Project / model', render: (r: SessionRow) => <div className="max-w-[300px]"><strong className="block truncate font-medium" title={r.project}>{projectLabel(r.project)}</strong><SessionModels session={r} className="text-[10px] mt-1" /></div> },
         { key: 'provider', label: 'Tool', render: (r: SessionRow) => <button className="text-btn" onClick={() => openProvider(r.provider)}><span className="provider-dot" style={{ background: PROVIDER_COLORS[r.provider] }} />{PROVIDER_NAMES[r.provider]}</button> },
         { key: 'last', label: 'Last active', render: (r: SessionRow) => <span className="muted whitespace-nowrap">{fmtDateTime(r.lastAt)}</span> },

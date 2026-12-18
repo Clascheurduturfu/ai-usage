@@ -114,6 +114,12 @@ export interface AppMeta {
   managerError?: string
 }
 
+export interface BackendStatus {
+  state: 'starting' | 'connected' | 'reconnecting' | 'disconnected'
+  attempt: number
+  reason?: string | null
+}
+
 export interface ScanStatus {
   lastScanAt: number
   scanning: boolean

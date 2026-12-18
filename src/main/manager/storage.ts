@@ -89,8 +89,9 @@ export class Vault {
   protectedSnapshot(): Record<string, string> { return { ...this.values } }
   async restoreProtected(values: Record<string, string>): Promise<void> { await atomicWrite(this.file, JSON.stringify(values, null, 2)); this.values = { ...values }; this.clear() }
   redact(message: string): string {
-    for (const secret of this.cached.values()) if (secret.length) message = message.split(secret).join('[redacted]')
-    return message
+    let text = typeof message === 'string' ? message : String(message ?? '')
+    for (const secret of this.cached.values()) if (secret.length) text = text.split(secret).join('[redacted]')
+    return text
   }
   clear(): void { this.cached.clear() }
 }

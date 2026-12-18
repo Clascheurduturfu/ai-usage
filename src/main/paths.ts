@@ -3,18 +3,31 @@ import os from 'node:os'
 import path from 'node:path'
 import type { ProviderId, Settings } from '../shared/types'
 
+function xdgDir(envVar: string, fallbackRelative: string, home = os.homedir()): string {
+  const value = process.env[envVar]?.trim()
+  return value && path.isAbsolute(value) ? value : path.join(home, fallbackRelative)
+}
+
+/** Per-user application config/support directory across Windows, macOS and Linux. */
+export function configBasePath(home = os.homedir(), platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'darwin') return path.join(home, 'Library', 'Application Support')
+  if (platform === 'win32') return process.env.APPDATA ?? path.join(home, 'AppData', 'Roaming')
+  return xdgDir('XDG_CONFIG_HOME', '.config', home)
+}
+
 /**
- * Default on-disk data locations for each supported AI coding tool (Windows).
+ * Default on-disk data locations for each supported AI coding tool.
  * All can be overridden in Settings.
  */
 export function defaultRoots(): Record<ProviderId, string> {
   const home = os.homedir()
-  const appData = process.platform === 'darwin' ? path.join(home, 'Library', 'Application Support') : process.env.APPDATA ?? path.join(home, 'AppData', 'Roaming')
+  const appData = configBasePath(home)
+  const dataHome = xdgDir('XDG_DATA_HOME', path.join('.local', 'share'), home)
   return {
     claude: path.join(home, '.claude'),
     codex: path.join(home, '.codex'),
     gemini: path.join(home, '.gemini', 'tmp'),
-    opencode: path.join(home, '.local', 'share', 'opencode'),
+    opencode: path.join(dataHome, 'opencode'),
     zcode: path.join(home, '.zcode', 'cli'),
     antigravity: path.join(home, '.gemini', 'antigravity'),
     copilot: path.join(appData, 'Code', 'User', 'globalStorage', 'github.copilot-chat'),
@@ -36,10 +49,9 @@ export function appDbPath(): string {
 
 export function userDataPath(): string {
   if (process.env.AIU_PROFILE) return path.resolve(process.env.AIU_PROFILE)
-  const base = process.platform === 'darwin'
-    ? path.join(os.homedir(), 'Library', 'Application Support')
-    : process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming')
-  return path.join(base, process.platform === 'darwin' ? 'AI Usage' : 'AI Usage for Windows')
+  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'AI Usage')
+  if (process.platform === 'win32') return path.join(process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'), 'AI Usage for Windows')
+  return path.join(xdgDir('XDG_DATA_HOME', path.join('.local', 'share')), 'ai-usage')
 }
 
 export function existsDir(p: string): boolean {

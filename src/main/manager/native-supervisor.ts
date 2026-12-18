@@ -19,33 +19,58 @@ export class NativeSupervisor {
   constructor(readonly data: string, private native: NativeCall, private notify: () => void, readonly pool?: string) {}
   executable(): string { return process.env.AIU_MCP_EXE ?? path.join(path.dirname(process.env.AIU_HOST_EXE ?? process.execPath), process.platform === 'win32' ? 'aiu-mcp.exe' : 'aiu-mcp') }
   start(): Promise<void> {
-    return this.starting ??= (async () => {
+    if (this.starting) return this.starting
+    const task = (async () => {
       await fs.access(this.executable())
       const child = this.process = spawn(this.executable(), ['--supervisor', this.data], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       child.stderr?.on('data', () => undefined)
-      child.once('close', () => { this.port = 0; this.starting = undefined; this.status = { paused: this.status.paused, workers: [] }; this.notify() })
+      child.stdin?.on('error', () => undefined)
+      child.once('close', () => { this.port = 0; if (this.starting === task) this.starting = undefined; this.status = { paused: this.status.paused, workers: [] }; this.notify() })
       const info = await new Promise<{ port: number; token: string }>((resolve, reject) => {
         const lines = new FrameReader(child.stdout!), timer = setTimeout(() => { lines.close(); reject(new Error('Native supervisor did not start')); child.kill() }, 15_000)
-        child.once('error', reject); lines.once('line', text => { clearTimeout(timer); lines.close(); try { resolve(JSON.parse(text)) } catch { reject(new Error('Invalid native supervisor handshake')) } })
+        child.once('error', error => { clearTimeout(timer); lines.close(); reject(error) })
+        child.once('close', () => { clearTimeout(timer); lines.close(); reject(new Error('Native supervisor exited during startup')) })
+        lines.once('line', text => { clearTimeout(timer); lines.close(); try { resolve(JSON.parse(text)) } catch { reject(new Error('Invalid native supervisor handshake')) } })
         child.stdin!.write(JSON.stringify({ token: this.token, pool: this.pool }) + '\n')
       })
       this.port = info.port
       await this.native('mcp-supervisor', JSON.stringify(info))
       await this.refresh()
-    })()
+    })().catch(error => {
+      if (this.starting === task) this.starting = undefined
+      throw error
+    })
+    this.starting = task
+    return task
   }
   async socket(): Promise<net.Socket> {
     if (!this.port) await this.start()
-    return new Promise((resolve, reject) => { const socket = net.connect({ host: '127.0.0.1', port: this.port }); socket.once('connect', () => resolve(socket)); socket.once('error', reject) })
+    return new Promise((resolve, reject) => {
+      const socket = net.connect({ host: '127.0.0.1', port: this.port })
+      const onError = (error: Error): void => { socket.off('connect', onConnect); reject(error) }
+      const onConnect = (): void => {
+        socket.off('error', onError)
+        // Keep an error sink attached across the microtask hop until the caller wires its own handler.
+        socket.on('error', () => undefined)
+        resolve(socket)
+      }
+      socket.once('connect', onConnect)
+      socket.once('error', onError)
+    })
   }
   frame(action: string, fields: Record<string, unknown> = {}): string { return JSON.stringify({ token: this.token, action, ...fields }) + '\n' }
   async control(action: string, name?: string, fields: Record<string, unknown> = {}): Promise<RuntimeStatus> {
     const socket = await this.socket(), lines = new FrameReader(socket)
     return new Promise((resolve, reject) => {
+      let done = false
       const cleanup = (): void => { lines.close(); socket.destroy() }
-      socket.setTimeout(5000, () => { cleanup(); reject(new Error('Supervisor control timed out')) }); socket.on('error', reject)
-      lines.once('line', text => { cleanup(); try { const status = JSON.parse(text); if (status.error) throw new Error(status.error); this.status = status; resolve(status); this.notify() } catch (error) { reject(error) } })
-      socket.write(this.frame(action, { ...fields, ...(name ? { name } : {}) }))
+      const fail = (error: unknown): void => { if (done) return; done = true; cleanup(); reject(error) }
+      const ok = (status: RuntimeStatus): void => { if (done) return; done = true; cleanup(); this.status = status; resolve(status); this.notify() }
+      socket.setTimeout(5000, () => fail(new Error('Supervisor control timed out')))
+      socket.on('error', fail)
+      socket.once('close', () => fail(new Error('Supervisor control closed before replying')))
+      lines.once('line', text => { try { const status = JSON.parse(text); if (status.error) throw new Error(status.error); ok(status) } catch (error) { fail(error) } })
+      socket.write(this.frame(action, { ...fields, ...(name ? { name } : {}) }), error => { if (error) fail(error) })
     })
   }
   async refresh(): Promise<void> { await this.control('status') }
@@ -88,20 +113,35 @@ export class NativeTransport {
     const socket = this.socket = await this.supervisor.socket(), lines = this.lines = new FrameReader(socket)
     socket.on('error', e => this.onerror?.(e)); socket.once('close', () => { lines.close(); this.onclose?.() })
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { reject(new Error('Worker start timed out')); socket.destroy() }, 30_000)
+      let started = false
+      const timer = setTimeout(() => { if (started) return; started = true; reject(new Error('Worker start timed out')); socket.destroy() }, 30_000)
+      const failBoot = (error: Error): void => { if (started) return; started = true; clearTimeout(timer); reject(error) }
+      const onBootError = (error: Error): void => failBoot(error)
+      const onBootClose = (): void => failBoot(new Error('Worker disconnected before startup'))
+      socket.once('error', onBootError)
+      socket.once('close', onBootClose)
       lines.on('line', text => { if (text.length > 16 * 1024 * 1024) { socket.destroy(); return }; try {
         const event = JSON.parse(text)
-        if (event.error) { clearTimeout(timer); const error = new Error(event.error); reject(error); this.onerror?.(error); socket.destroy() }
-        else if (event.event === 'started') { clearTimeout(timer); this.pid = event.pid; resolve() }
+        if (event.error) { const error = new Error(event.error); failBoot(error); this.onerror?.(error); socket.destroy() }
+        else if (event.event === 'started') { started = true; clearTimeout(timer); socket.off('error', onBootError); socket.off('close', onBootClose); this.pid = event.pid; resolve() }
         else if (event.event === 'message') this.onmessage?.(event.message)
         else if (event.event === 'stdout') this.onstdout?.(event.text)
         else if (event.event === 'stderr') this.onstderr?.(event.text)
         else if (event.event === 'exit') { this.onexit?.(event.code); socket.destroy() }
       } catch { this.onerror?.(new Error('Malformed supervisor response')); socket.destroy() } })
-      socket.once('close', () => { clearTimeout(timer); reject(new Error('Worker disconnected before startup')) })
-      socket.write(this.supervisor.frame('spawn', { ...this.spec, id: this.id, name: this.name, kind: this.kind, exec, diagnostics: !!this.onstderr }))
+      socket.write(this.supervisor.frame('spawn', { ...this.spec, id: this.id, name: this.name, kind: this.kind, exec, diagnostics: !!this.onstderr }), error => { if (error) failBoot(error) })
     })
   }
   async send(message: JSONRPCMessage): Promise<void> { if (!this.socket || this.socket.destroyed) throw new Error('Worker is not running'); await new Promise<void>((resolve, reject) => this.socket!.write(JSON.stringify({ message }) + '\n', error => error ? reject(error) : resolve())) }
-  async close(): Promise<void> { try { if (this.pid && this.supervisor.alive() && !this.socket?.destroyed) await this.supervisor.control('release', undefined, { id: this.id }) } finally { this.lines?.close(); this.socket?.destroy() } }
+  async close(): Promise<void> {
+    try {
+      if (this.pid && this.supervisor.alive() && !this.socket?.destroyed) {
+        // Destroying the worker socket in finally also stops the worker in the supervisor;
+        // a transient reset on the control socket during teardown must never reject close().
+        await this.supervisor.control('release', undefined, { id: this.id }).catch(() => undefined)
+      }
+    } finally {
+      this.lines?.close(); this.socket?.destroy()
+    }
+  }
 }

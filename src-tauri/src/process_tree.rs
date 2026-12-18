@@ -230,7 +230,7 @@ mod platform {
                     break;
                 }
                 for pid in pids {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     {
                         let identity = process_identity(pid);
                         if identity.is_none() || process_identity(pid) != identity {
@@ -350,11 +350,90 @@ mod platform {
     pub fn process_identity(pid: u32) -> Option<(u64, u64)> {
         darwin::info(pid).map(|info| (info.start_sec, info.start_usec))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    fn parse_proc_stat(pid: u32) -> Option<(char, u32, u64)> {
+        let text = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+        let close = text.rfind(')')?;
+        let mut fields = text.get(close + 1..)?.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let _ppid = fields.next()?;
+        let pgrp: u32 = fields.next()?.parse().ok()?;
+        let starttime: u64 = fields.nth(16)?.parse().ok()?;
+        Some((state, pgrp, starttime))
+    }
+    #[cfg(target_os = "linux")]
+    fn group_pids(pgid: u32) -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return vec![];
+        };
+        let mut pids = vec![];
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if let Some((state, proc_pgid, _)) = parse_proc_stat(pid) {
+                if proc_pgid == pgid && state != 'Z' && state != 'X' {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+    #[cfg(target_os = "linux")]
+    fn resident_memory(pid: u32) -> u64 {
+        let Ok(statm) = std::fs::read_to_string(format!("/proc/{}/statm", pid)) else {
+            return 0;
+        };
+        let pages: u64 = statm
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64;
+        pages.saturating_mul(page_size)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn process_identity(pid: u32) -> Option<(u64, u64)> {
+        parse_proc_stat(pid)
+            .filter(|(state, _, _)| *state != 'Z' && *state != 'X')
+            .map(|(_, _, start)| (start, 0))
+    }
+    #[cfg(target_os = "linux")]
+    pub fn marked_pids(marker: &str) -> Vec<u32> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::getuid() };
+        let needle = format!("__AI_USAGE_WORKER_UUID={}", marker);
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return vec![];
+        };
+        let mut found = vec![];
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.uid() != uid {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(format!("/proc/{}/environ", pid)) else {
+                continue;
+            };
+            if bytes
+                .split(|b| *b == 0)
+                .any(|item| item == needle.as_bytes())
+            {
+                found.push(pid);
+            }
+        }
+        found
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn group_pids(pid: u32) -> Vec<u32> {
         vec![pid]
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn resident_memory(_pid: u32) -> u64 {
         0
     }
@@ -429,7 +508,7 @@ mod platform {
         }
         found
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn marked_pids(_marker: &str) -> Vec<u32> {
         vec![]
     }

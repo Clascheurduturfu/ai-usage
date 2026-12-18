@@ -1,7 +1,6 @@
-import os from 'node:os'
 import path from 'node:path'
 import type { Settings } from '../../shared/types'
-import { existsFile } from '../paths'
+import { configBasePath, existsFile } from '../paths'
 import { DB, UpsertEvent, upsertEvents, openExternalDb } from '../db'
 import { ProviderAdapter, ScanOutcome } from './types'
 
@@ -9,7 +8,7 @@ export function copilotRoot(settings: Settings): string {
   return (
     settings.paths.copilot ??
     path.join(
-      process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'),
+      configBasePath(),
       'Code',
       'User',
       'globalStorage',

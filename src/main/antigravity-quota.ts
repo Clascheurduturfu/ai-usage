@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openExternalDb } from './db'
+import { configBasePath } from './paths'
 import type { AntigravityQuotaDTO } from '../shared/types'
 import { antigravityRpc } from './antigravity-rpc'
 
@@ -32,6 +33,20 @@ export function antigravityBinaryCandidates(): string[] {
     return [
       ...roots.flatMap((root) => ['Antigravity.app', 'Antigravity IDE.app'].map((name) => path.join(root, name, 'Contents', 'Resources', 'bin', 'language_server'))),
       path.join(os.homedir(), '.local', 'bin', 'agy')
+    ]
+  }
+  if (process.platform === 'linux') {
+    const home = os.homedir()
+    const pathAgy = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, 'agy'))
+    return [
+      '/snap/antigravity/current/opt/antigravity/resources/bin/language_server',
+      '/usr/share/antigravity/resources/bin/language_server',
+      '/usr/lib/antigravity/resources/bin/language_server',
+      '/opt/antigravity/resources/bin/language_server',
+      '/opt/Antigravity/resources/bin/language_server',
+      path.join(home, '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server'),
+      path.join(home, '.local', 'bin', 'agy'),
+      ...pathAgy
     ]
   }
   const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local')
@@ -125,7 +140,7 @@ export function extractAntigravityRefreshToken(stateDbPath: string): string | nu
 }
 
 export function stateDbPath(): string {
-  const base = process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support') : process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming')
+  const base = configBasePath()
   const candidates = ['Antigravity IDE', 'Antigravity'].map((name) => path.join(base, name, 'User', 'globalStorage', 'state.vscdb'))
   return candidates.filter((file) => fs.existsSync(file)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0] ?? candidates[0]
 }
@@ -428,11 +443,12 @@ export async function fetchAntigravityQuota(clientSecret?: string): Promise<Anti
       }
     }
     const standalone = standaloneToken(), file = stateDbPath()
-    const refreshToken = process.platform === 'darwin' && standalone?.refresh_token ? standalone.refresh_token : extractAntigravityRefreshToken(file) ?? standalone?.refresh_token
+    const posix = process.platform === 'darwin' || process.platform === 'linux'
+    const refreshToken = posix && standalone?.refresh_token ? standalone.refresh_token : extractAntigravityRefreshToken(file) ?? standalone?.refresh_token
     const metadata = {
       metadata: { ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' }
     }
-    let accessToken = process.platform === 'darwin' ? standalone?.access_token ?? extractAntigravityAccessToken(file) : undefined
+    let accessToken = posix ? standalone?.access_token ?? extractAntigravityAccessToken(file) : undefined
     let load: CloudCodeResp | undefined
     if (accessToken) {
       try { load = await cloudcodePost<CloudCodeResp>('loadCodeAssist', accessToken, metadata) }

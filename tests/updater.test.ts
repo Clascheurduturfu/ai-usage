@@ -13,7 +13,12 @@ let nextId = 1
 function release(tag: string, prerelease: boolean, extra: Partial<GhRelease> = {}, digest: string | null = `sha256:${sha}`): GhRelease {
   const version = tag.replace(/^v/, ''), id = nextId++
   return { id, tag_name: tag, name: `AI Usage ${version}`, draft: false, prerelease, body: 'notes', html_url: `https://github.com/o/r/releases/tag/${tag}`,
-    assets: [{ id: id * 10, name: `AI Usage_${version}_x64-setup.exe`, size: bytes.length, digest }, { id: id * 10 + 1, name: `AI Usage_${version}_aarch64.dmg`, size: bytes.length, digest }], ...extra }
+    assets: [
+      { id: id * 10, name: `AI Usage_${version}_x64-setup.exe`, size: bytes.length, digest },
+      { id: id * 10 + 1, name: `AI Usage_${version}_aarch64.dmg`, size: bytes.length, digest },
+      { id: id * 10 + 2, name: `AI Usage_${version}_amd64.AppImage`, size: bytes.length, digest },
+      { id: id * 10 + 3, name: `AI Usage_${version}_amd64.deb`, size: bytes.length, digest }
+    ], ...extra }
 }
 
 describe('version order', () => {
@@ -36,11 +41,13 @@ describe('release selection', () => {
     const pick = selectUpdate(feed, 'preview', '1.0.2', 'win32', 'x64')!
     expect(pick.version).toBe('1.1.0-beta.10'); expect(pick.asset.name).toBe('AI Usage_1.1.0-beta.10_x64-setup.exe'); expect(pick.sha256).toBe(sha)
     expect(selectUpdate(feed, 'preview', '1.0.2', 'darwin', 'arm64')?.asset.name).toBe('AI Usage_1.1.0-beta.10_aarch64.dmg')
+    expect(selectUpdate(feed, 'preview', '1.0.2', 'linux', 'x64')?.asset.name).toBe('AI Usage_1.1.0-beta.10_amd64.AppImage')
   })
   it('accepts the names GitHub stores, where the space became a dot', () => {
     const dotted = (r: GhRelease): GhRelease => ({ ...r, assets: r.assets.map(a => ({ ...a, name: a.name.replace(' ', '.') })) })
     expect(selectUpdate([dotted(release('v1.0.0-rc.21', true))], 'preview', '1.0.0-rc.19', 'darwin', 'arm64')?.asset.name).toBe('AI.Usage_1.0.0-rc.21_aarch64.dmg')
     expect(selectUpdate([dotted(release('v1.0.0-rc.21', true))], 'preview', '1.0.0-rc.19', 'win32', 'x64')?.asset.name).toBe('AI.Usage_1.0.0-rc.21_x64-setup.exe')
+    expect(selectUpdate([dotted(release('v1.0.0-rc.21', true))], 'preview', '1.0.0-rc.19', 'linux', 'x64')?.asset.name).toBe('AI.Usage_1.0.0-rc.21_amd64.AppImage')
   })
   it('offers Preview users a newer Stable', () => {
     expect(selectUpdate([...feed, release('v1.1.0', false)], 'preview', '1.1.0-beta.10', 'win32', 'x64')?.version).toBe('1.1.0')
@@ -53,7 +60,7 @@ describe('release selection', () => {
     expect(() => selectUpdate([release('v1.0.4', false, { assets: [] })], 'stable', '1.0.2', 'win32', 'x64')).toThrow(/no package/)
     const twice = release('v1.0.4', false); twice.assets.push({ ...twice.assets[0], id: 999 })
     expect(() => selectUpdate([twice], 'stable', '1.0.2', 'win32', 'x64')).toThrow(/more than one/)
-    expect(() => selectUpdate([release('v1.0.4', false)], 'stable', '1.0.2', 'linux', 'x64')).toThrow(/not available/)
+    expect(() => selectUpdate([release('v1.0.4', false)], 'stable', '1.0.2', 'freebsd', 'x64')).toThrow(/not available/)
   })
   it('only follows HTTPS redirects to GitHub asset hosts', () => {
     expect(allowedAssetUrl(new URL('https://release-assets.githubusercontent.com/x'))).toBe(true)
@@ -63,14 +70,14 @@ describe('release selection', () => {
 })
 
 type Route = (url: string, init?: RequestInit) => Response | Promise<Response>
-async function harness(routes: Route, options: { installed?: string; busy?: string; platform?: string; installDir?: string; launchFails?: boolean } = {}) {
+async function harness(routes: Route, options: { installed?: string; busy?: string; platform?: string; installDir?: string; appImage?: string; launchFails?: boolean } = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aiu-update-'))
   let prefs: UpdatePrefs | null = null
   const launched: string[] = []
   const updater = new Updater({ installed: options.installed ?? '1.0.2', dataDir, platform: options.platform ?? 'win32', arch: 'x64', repository: 'o/r',
     prefs: { read: () => prefs, write: p => { prefs = { ...p } } }, notify: () => undefined, busy: () => options.busy ?? null,
     fetch: (async (input: string | URL, init?: RequestInit) => routes(String(input), init)) as typeof fetch,
-    installDir: options.installDir,
+    installDir: options.installDir, appImage: options.appImage,
     launch: async file => { if (options.launchFails) throw new Error('denied'); launched.push(file) } })
   return { updater, dataDir, launched, prefs: () => prefs }
 }
@@ -161,5 +168,17 @@ describe('updater flow', () => {
     const { updater } = await harness(() => { calls++; return json([]) })
     await updater.checkOnLaunch(); await updater.checkOnLaunch()
     expect(calls).toBe(1); expect(updater.status().state).toBe('up-to-date')
+  })
+  it('supports AppImage in-place updates on Linux and manual mode for package installs', async () => {
+    const r = release('v1.0.3', false)
+    const routes: Route = url => url.includes('per_page') ? json([r]) : url.endsWith(`/releases/assets/${r.assets[2].id}`) ? new Response(bytes) : url.endsWith(`/releases/${r.id}`) ? json(r) : new Response('missing', { status: 404 })
+    const manual = await harness(routes, { platform: 'linux' })
+    expect((await manual.updater.check()).installKind).toBe('manual')
+    const appimage = await harness(routes, { platform: 'linux', appImage: '/tmp/AI-Usage.AppImage' })
+    expect((await appimage.updater.check()).installKind).toBe('installer')
+    const ready = await appimage.updater.download()
+    expect(ready.state).toBe('ready')
+    expect((await appimage.updater.install()).state).toBe('installing')
+    expect(path.basename(appimage.launched[0])).toBe('AI-Usage-1.0.3.AppImage')
   })
 })

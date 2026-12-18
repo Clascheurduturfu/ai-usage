@@ -1,11 +1,11 @@
-import type { AnalyticsDTO, AppMeta, HistoryDTO, HistoryFilter, OverviewDTO, PriceCatalogEntry, ProviderDetailDTO, ProviderId, QuotaSnapshotDTO, ScanStatus, Settings, UsageFilter } from './types'
+import type { AnalyticsDTO, AppMeta, BackendStatus, HistoryDTO, HistoryFilter, OverviewDTO, PriceCatalogEntry, ProviderDetailDTO, ProviderId, QuotaSnapshotDTO, ScanStatus, Settings, UsageFilter } from './types'
 import type { UpdateChannel, UpdateStatus } from './update'
 import type { AgentProfile, EndpointRecord, EndpointTest, LaunchSelection, ManagerSnapshot, McpRecord, MigrationPreview, ProxyRecord, SharingStatus, SkillFolder, SyncPreview, SyncResult, SyncApplyOptions, InstallPreview, McpSetupPreview, McpDeviceStatus } from './manager'
 
 export function createApi(
   invoke: <T>(method: string, params?: unknown) => Promise<T>,
-  subscribe: (event: string, cb: () => void) => () => void,
-  native: { pickFolder(): Promise<string | null>; pickJsonFile(): Promise<string | null>; openPath(p: string): Promise<string>; mcpControl?(action: 'stop' | 'resume', name: string): Promise<unknown> }
+  subscribe: (event: string, cb: (payload?: unknown) => void) => () => void,
+  native: { pickFolder(): Promise<string | null>; pickJsonFile(): Promise<string | null>; openPath(p: string): Promise<string>; mcpControl?(action: 'stop' | 'resume', name: string): Promise<unknown>; backendStatus?(): Promise<BackendStatus>; restartBackend?(): Promise<BackendStatus> }
 ) {
   return {
     meta: () => invoke<AppMeta>('app:meta'),
@@ -26,9 +26,13 @@ export function createApi(
     pickFolder: native.pickFolder,
     pickJsonFile: native.pickJsonFile,
     openPath: native.openPath,
-    onDataUpdated: (cb: () => void) => subscribe('data:updated', cb),
-    onManagerUpdated: (cb: () => void) => subscribe('manager:updated', cb),
-    onUpdateStatus: (cb: () => void) => subscribe('update:updated', cb),
+    onDataUpdated: (cb: () => void) => subscribe('data:updated', () => cb()),
+    onManagerUpdated: (cb: () => void) => subscribe('manager:updated', () => cb()),
+    onUpdateStatus: (cb: () => void) => subscribe('update:updated', () => cb()),
+    onBackendReady: (cb: () => void) => subscribe('backend:ready', () => cb()),
+    onBackendStatus: (cb: (status: BackendStatus) => void) => subscribe('backend:status', (payload) => { if (payload && typeof payload === 'object' && 'state' in payload) cb(payload as BackendStatus) }),
+    backendStatus: () => native.backendStatus ? native.backendStatus() : Promise.resolve<BackendStatus>({ state: 'connected', attempt: 0, reason: null }),
+    restartBackend: () => native.restartBackend ? native.restartBackend() : Promise.resolve<BackendStatus>({ state: 'connected', attempt: 0, reason: null }),
     updateStatus: () => invoke<UpdateStatus>('update:status'),
     checkForUpdates: () => invoke<UpdateStatus>('update:check'),
     setUpdateChannel: (channel: UpdateChannel) => invoke<UpdateStatus>('update:channel', channel),

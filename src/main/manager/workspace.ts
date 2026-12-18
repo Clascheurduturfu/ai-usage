@@ -68,11 +68,13 @@ export class WorkspaceAdapter {
     if (!ref) throw new Error('Import the Google Cloud OAuth client in Workspace project settings first')
     const client = JSON.parse(await this.vault.get(ref)), state = randomBytes(32).toString('base64url'), verifier = randomBytes(48).toString('base64url')
     const server = http.createServer((req, res) => {
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      let url: URL
+      try { url = new URL(req.url ?? '/', 'http://127.0.0.1') } catch { res.writeHead(400); res.end('Invalid callback URL'); return }
       if (req.method !== 'GET' || url.pathname !== '/callback' || url.searchParams.get('state') !== state || !this.pending.has(state)) { res.writeHead(400); res.end('Unknown or expired Google sign-in'); return }
       void this.dispatch('workspace:finish', { state, code: url.searchParams.get('code'), error: url.searchParams.get('error') }).then(() => { res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }); res.end('Google account connected. Return to AI Usage.') }, () => { res.writeHead(400, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }); res.end('Google sign-in failed. Return to AI Usage for details.') })
     })
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve() }) })
+    server.on('error', () => undefined)
     const redirect = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}/callback`
     const timer = setTimeout(() => { this.pending.delete(state); server.close(); this.states[account] = { state: 'Sign-in expired' }; this.notify() }, 10 * 60_000)
     this.pending.set(state, { account, verifier, redirect, client, server, timer })

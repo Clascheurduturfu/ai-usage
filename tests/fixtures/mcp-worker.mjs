@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 const file = process.argv[2]
 if (process.argv.includes('--grandchild')) { setInterval(() => {}, 1000) }
 else if (process.argv.includes('--child')) {
-  const child = spawn(process.execPath, [process.argv[1], file, '--grandchild'], { detached: process.platform === 'darwin', stdio: 'ignore' })
+  const child = spawn(process.execPath, [process.argv[1], file, '--grandchild'], { detached: process.platform !== 'win32', stdio: 'ignore' })
   fs.appendFileSync(file, JSON.stringify({ grandchild: child.pid }) + '\n')
   setInterval(() => {}, 1000)
 } else {

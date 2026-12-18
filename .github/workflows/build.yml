@@ -24,6 +24,8 @@ jobs:
             artifact: windows-x64
           - os: macos-15
             artifact: macos-apple-silicon
+          - os: ubuntu-22.04
+            artifact: linux-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -35,6 +37,11 @@ jobs:
           node-version: '24.14.0'
           cache: npm
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2 xdg-utils file
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
       - name: Test
@@ -45,11 +52,16 @@ jobs:
       - name: Build macOS app and disk image
         if: runner.os == 'macOS'
         run: sh scripts/build-mac.sh
+      - name: Build Linux packages
+        if: runner.os == 'Linux'
+        run: sh scripts/build-linux.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ai-usage-${{ matrix.artifact }}
           path: |
             src-tauri/target/release/bundle/nsis/*-setup.exe
             src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
           retention-days: 7

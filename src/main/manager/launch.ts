@@ -81,13 +81,17 @@ export class AgentLauncher {
       const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NoExit', '-Command', script], { cwd, env: environment, detached: true, stdio: 'ignore', windowsHide: false })
       await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) }); child.unref(); return { pid: child.pid! }
     }
-    if (process.platform === 'darwin') {
+    if (process.platform === 'darwin' || process.platform === 'linux') {
       const quote = (value: string): string => "'" + value.replaceAll("'", "'\\''") + "'"
-      const file = path.join(this.store.data, 'launches', randomUUID() + '.command')
+      const file = path.join(this.store.data, 'launches', randomUUID() + (process.platform === 'darwin' ? '.command' : '.sh'))
       const credential = c.ref && process.env.AIU_HOST_EXE ? `"$(${quote(process.env.AIU_HOST_EXE)} ${quote('--credential-ref=' + c.ref)} ${quote('--profile=' + this.store.data)})"` : undefined
       const exports = Object.entries(environment).filter(([name]) => name === 'AI_USAGE_API_KEY' || name.startsWith('ANTHROPIC_') || name === 'OPENCODE_CONFIG_CONTENT')
         .map(([name, value]) => `export ${name}=${credential && ['AI_USAGE_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].includes(name) ? credential : quote(value ?? '')}`).join('\n')
-      const script = `#!/bin/sh\n# Private launch handoff; remove it before starting the client.\nrm -f -- "$0"\ncd ${quote(cwd)} || exit 1\nexport PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"\n${exports}\n${[command, ...args].map(quote).join(' ')}\n`
+      const pathLine = process.platform === 'darwin'
+        ? 'export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"'
+        : 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/snap/bin:$PATH"'
+      const invoke = `${process.platform === 'linux' ? 'exec ' : ''}${[command, ...args].map(quote).join(' ')}`
+      const script = `#!/bin/sh\n# Private launch handoff; remove it before starting the client.\nrm -f -- "$0"\ncd ${quote(cwd)} || exit 1\n${pathLine}\n${exports}\n${invoke}\n`
       await atomicWrite(file, script); await fs.chmod(file, 0o700)
       try { await this.native('launch-terminal', file) } catch (e) { await fs.rm(file, { force: true }); throw e }
       return { pid: 0 }

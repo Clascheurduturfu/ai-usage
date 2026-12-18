@@ -82,7 +82,9 @@ export class McpPreparation {
     if (path.isAbsolute(command)) return await exists(command) ? command : undefined
     const extra = process.platform === 'win32'
       ? [path.join(process.env.LOCALAPPDATA ?? path.join(this.home, 'AppData/Local'), 'Programs/Cua/cua-driver/bin')]
-      : ['/Applications/CuaDriver.app/Contents/MacOS', path.join(this.home, 'Applications/CuaDriver.app/Contents/MacOS'), '/opt/homebrew/bin', '/usr/local/bin']
+      : process.platform === 'darwin'
+        ? ['/Applications/CuaDriver.app/Contents/MacOS', path.join(this.home, 'Applications/CuaDriver.app/Contents/MacOS'), '/opt/homebrew/bin', '/usr/local/bin']
+        : ['/snap/bin', '/usr/local/bin', '/usr/bin', '/bin', path.join(this.home, '.cargo/bin')]
     const directories = [...(process.env.PATH ?? '').split(path.delimiter), path.join(this.home, '.local/bin'), ...extra].filter(Boolean)
     const phases = process.platform !== 'win32' ? [['']] : path.extname(command) ? [['']] : [['.exe'], ['.cmd', '.bat'], ['']]
     for (const suffixes of phases) for (const dir of directories) for (const suffix of suffixes) {
@@ -223,7 +225,7 @@ export class McpPreparation {
     for (const name of selected) {
       validateName(name); const spec = master[name]; if (!spec) throw new Error('Server not found')
       const source = mcpSource(name, spec); if (!source) throw new Error(`${name}: no portable installation recipe`)
-      const reuseBlender = source.kind === 'blender' && process.platform === 'darwin' ? await this.blender() : undefined
+      const reuseBlender = source.kind === 'blender' && (process.platform === 'darwin' || process.platform === 'linux') ? await this.blender() : undefined
       const reuseCua = source.kind === 'cua-driver' ? await this.cuaDriver(source.version) : undefined
       entries.push({
         name,
@@ -248,7 +250,9 @@ export class McpPreparation {
     await atomicWrite(file, Buffer.concat(chunks))
   }
   private async extract(archive: string, destination: string, format: 'tar.gz' | 'zip' = 'tar.gz'): Promise<void> {
-    const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/tar.exe') : '/usr/bin/tar'
+    const tar = process.platform === 'win32'
+      ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/tar.exe')
+      : (await this.command('tar') ?? '/usr/bin/tar')
     const listArgs = format === 'zip' ? ['-tf', archive] : ['-tzf', archive]
     const names = await this.run(tar, listArgs)
     if (names.split(/\r?\n/).some(name => name.startsWith('/') || /^[a-z]:/i.test(name) || name.replaceAll('\\', '/').split('/').includes('..'))) throw new Error('Unsafe archive member')
@@ -337,23 +341,40 @@ export class McpPreparation {
     if (!await exists(node)) { await fs.mkdir(bin, { recursive: true }); await fs.copyFile(process.execPath, node); if (process.platform !== 'win32') await fs.chmod(node, 0o755) }
     const npm = path.join(path.dirname(process.argv[1]), 'npm/bin/npm-cli.js')
     if (!await exists(npm)) throw new Error('This app build has no bundled npm. Install the updated AI Usage app.')
-    return { node, npm, env: { PATH: bin + path.delimiter + (process.env.PATH ?? ''), npm_config_cache: path.join(this.root, 'npm-cache') } }
+    return { node, npm, env: { PATH: bin + path.delimiter + (process.env.PATH ?? ''), npm_config_cache: path.join(this.root, 'npm-cache'), npm_config_logs_dir: path.join(this.root, 'npm-logs') } }
   }
   private async uv(): Promise<string> {
     const existing = await this.command('uv'); if (existing) return existing
-    if (process.platform !== 'darwin') throw new Error('Install uv, then prepare again')
+    const triple = process.platform === 'darwin'
+      ? (process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin')
+      : process.platform === 'linux' && (process.arch === 'arm64' || process.arch === 'x64')
+        ? (process.arch === 'arm64' ? 'aarch64-unknown-linux-gnu' : 'x86_64-unknown-linux-gnu')
+        : null
+    if (!triple) throw new Error('Install uv, then prepare again')
     const target = path.join(this.root, 'runtime', 'uv'); if (await exists(target)) return target
     const stage = path.join(this.root, 'downloads', randomUUID()); await fs.mkdir(stage, { recursive: true })
-    const triple = process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin'
-    const archive = path.join(stage, 'uv.tgz'); await this.download(`https://github.com/astral-sh/uv/releases/download/0.12.7/uv-${triple}.tar.gz`, archive)
-    await this.extract(archive, path.join(stage, 'payload')); await fs.mkdir(path.dirname(target), { recursive: true })
-    await fs.copyFile(path.join(stage, 'payload', `uv-${triple}`, 'uv'), target); await fs.chmod(target, 0o755)
-    await fs.rm(stage, { recursive: true, force: true }); return target
+    const base = 'https://github.com/astral-sh/uv/releases/download/0.12.7'
+    const archiveName = `uv-${triple}.tar.gz`
+    const archive = path.join(stage, 'uv.tgz')
+    try {
+      const shaRes = await fetch(`${base}/${archiveName}.sha256`, { signal: AbortSignal.timeout(30_000) })
+      if (!shaRes.ok) throw new Error(`uv checksum fetch failed (${shaRes.status})`)
+      const expected = (await shaRes.text()).trim().split(/\s+/)[0]?.toLowerCase()
+      if (!expected || !/^[0-9a-f]{64}$/.test(expected)) throw new Error('Invalid uv checksum')
+      await this.download(`${base}/${archiveName}`, archive)
+      const actual = createHash('sha256').update(await fs.readFile(archive)).digest('hex').toLowerCase()
+      if (actual !== expected) throw new Error('uv archive checksum mismatch')
+      await this.extract(archive, path.join(stage, 'payload')); await fs.mkdir(path.dirname(target), { recursive: true })
+      await fs.copyFile(path.join(stage, 'payload', `uv-${triple}`, 'uv'), target); await fs.chmod(target, 0o755)
+      return target
+    } finally {
+      await fs.rm(stage, { recursive: true, force: true })
+    }
   }
   private async install(name: string, source: McpSource): Promise<Receipt> {
     const root = path.join(this.root, 'servers', name, this.fingerprint(source).slice(0, 16)); await fs.mkdir(root, { recursive: true })
     let command: string, args: string[], env: Record<string, string> = {}, note: string | undefined
-    if (source.kind === 'blender' && process.platform === 'darwin') {
+    if (source.kind === 'blender' && (process.platform === 'darwin' || process.platform === 'linux')) {
       const reuse = await this.blender()
       if (reuse) return { fingerprint: this.fingerprint(source), command: reuse.command, args: reuse.args ?? [], env: reuse.env, preparedAt: Date.now(), note: 'Reuses existing Blender Lab installation' }
     }

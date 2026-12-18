@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { ArrowUpRight, Download, RefreshCw, Rocket } from 'lucide-react'
 import type { UpdateChannel, UpdateStatus } from '../../../shared/update'
 import { displayVersion } from '../../../shared/version'
+import { useApp } from '../App'
 import { api } from '../lib/ipc'
 import { relTime } from '../lib/format'
 import { Btn, Panel } from './ui'
@@ -14,12 +15,16 @@ const mb = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MB`
 
 /** Stable/Preview channel, explicit check, verified download and an explicit install. */
 export function UpdatesPanel(): React.ReactElement {
+  const { now } = useApp()
   const [status, setStatus] = useState<UpdateStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [working, setWorking] = useState(false)
   useEffect(() => {
-    const load = (): void => { api().updateStatus().then(setStatus, e => setError(String(e?.message ?? e))) }
-    load(); return api().onUpdateStatus(load)
+    let alive = true
+    const load = (): void => { api().updateStatus().then(s => { if (alive) setStatus(s) }, e => { if (alive) setError(String(e?.message ?? e)) }) }
+    load()
+    const off = api().onUpdateStatus(load)
+    return () => { alive = false; off() }
   }, [])
   const run = async (work: () => Promise<unknown>): Promise<void> => {
     setWorking(true); setError(null)
@@ -36,7 +41,7 @@ export function UpdatesPanel(): React.ReactElement {
     : status.state === 'installing' ? 'Installing…'
     : status.state === 'error' ? 'The last check did not finish.' : 'Not checked yet.'
   return <Panel className="settings-panel update-panel">
-    <div className="update-head"><div><h2>Updates</h2><p>Installed: <strong>v{displayVersion(status.installed)}</strong>{status.checkedAt ? <> · checked {relTime(status.checkedAt, Date.now())}</> : null}</p></div>
+    <div className="update-head"><div><h2>Updates</h2><p>Installed: <strong>v{displayVersion(status.installed)}</strong>{status.checkedAt ? <> · checked {relTime(status.checkedAt, now)}</> : null}</p></div>
       <Btn onClick={() => void run(() => api().openReleases())} title={status.releasesUrl}><ArrowUpRight size={13} />Releases</Btn></div>
     <div className="update-channels" role="radiogroup" aria-label="Update channel">{CHANNELS.map(c => <button key={c.id} type="button" role="radio" aria-checked={status.channel === c.id} className={status.channel === c.id ? 'selected' : ''} disabled={busy}
       onClick={() => { if (status.channel !== c.id) void run(() => api().setUpdateChannel(c.id)) }}><strong>{c.label}</strong><small>{c.hint}</small></button>)}</div>

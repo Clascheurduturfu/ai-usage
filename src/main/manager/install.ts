@@ -87,12 +87,13 @@ export class LibraryInstaller {
         const root = path.join(this.store.pool, 'mcp', preview.name)
         const npm = path.join(path.dirname(process.argv[1]), 'npm/bin/npm-cli.js')
         const environment = { ...process.env }
-        if (process.platform === 'darwin') {
+        if (process.platform !== 'win32') {
           const bin = path.join(this.store.data, 'runtime-bin'); await fs.mkdir(bin, { recursive: true })
           const node = path.join(bin, 'node'), existing = await fs.lstat(node).catch(() => null)
-          if (existing && !existing.isSymbolicLink()) throw new Error('Unexpected file in the private Node runtime folder')
+          if (existing && !existing.isSymbolicLink() && !existing.isFile()) throw new Error('Unexpected file in the private Node runtime folder')
           if (existing) await fs.unlink(node)
-          await fs.symlink(process.execPath, node)
+          try { await fs.symlink(process.execPath, node) }
+          catch { await fs.copyFile(process.execPath, node); await fs.chmod(node, 0o755) }
           environment.PATH = bin + path.delimiter + (environment.PATH ?? '')
         } else {
           const bin = path.join(this.store.data, 'runtime-bin'); await fs.mkdir(bin, { recursive: true })

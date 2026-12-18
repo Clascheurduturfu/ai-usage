@@ -21,6 +21,7 @@ function SettingsForm({ initial }: { initial: Settings }): React.ReactElement {
   const [tab, setTab] = useState<Tab>('General')
   const [catalog, setCatalog] = useState<PriceCatalogEntry[]>([])
   const [catalogError, setCatalogError] = useState<string | null>(null)
+  const [catalogAttempt, setCatalogAttempt] = useState(0)
   const [priceSearch, setPriceSearch] = useState('')
   const [confirmRebuild, setConfirmRebuild] = useState(false)
   const [newPrice, setNewPrice] = useState({ model: '', input: '', output: '', cacheRead: '', cacheWrite: '' })
@@ -35,8 +36,13 @@ function SettingsForm({ initial }: { initial: Settings }): React.ReactElement {
     setDraft((current) => JSON.stringify(current) === JSON.stringify(previous) ? initial : current)
   }, [initial])
   useEffect(() => {
-    void api().getPriceCatalog().then(setCatalog).catch((e) => setCatalogError(String(e)))
-  }, [])
+    let alive = true
+    void api().getPriceCatalog()
+      .then((rows) => { if (alive) { setCatalog(rows); setCatalogError(null) } })
+      .catch((e) => { if (alive) setCatalogError(e instanceof Error ? e.message : String(e)) })
+    return () => { alive = false }
+  }, [catalogAttempt])
+  const nonNeg = (raw: string, fallback: number): number => { const n = Number(raw); return Number.isFinite(n) && n >= 0 ? n : fallback }
   const patch = (p: Partial<Settings>): void => setDraft((d) => ({ ...d, ...p }))
   const save = (): void => { void runAction('save', async () => { setDraft(await api().setSettings(draft)) }, 'Settings saved.') }
   const addPrice = (): void => {
@@ -65,9 +71,9 @@ function SettingsForm({ initial }: { initial: Settings }): React.ReactElement {
     {tab === 'Plans' && <>
       <Panel className="settings-panel"><h2>Claude Code estimates</h2><p>Claude does not report an exact balance here. These community token limits provide an estimate; actual capacity can differ. Pin the estimate on Overview using Customize.</p><div className="settings-form">
         <Field label="Claude plan"><select value={draft.claudePlan} onChange={(e) => { const plan = e.target.value as Settings['claudePlan']; patch({ claudePlan: plan, claude5hLimit: { pro: 45000, max5: 160000, max20: 400000, custom: draft.claude5hLimit }[plan] }) }}><option value="pro">Pro</option><option value="max5">Max 5x</option><option value="max20">Max 20x</option><option value="custom">Custom</option></select></Field>
-        <Field label="5-hour token limit" hint="Zero disables the estimate"><input type="number" min="0" value={draft.claude5hLimit} onChange={(e) => patch({ claude5hLimit: Number(e.target.value) })} /></Field>
-        <Field label="Weekly token limit" hint="Optional; leave empty to hide"><input type="number" min="0" value={draft.claudeWeeklyLimit ?? ''} onChange={(e) => patch({ claudeWeeklyLimit: e.target.value === '' ? null : Number(e.target.value) })} /></Field>
-      </div></Panel><Panel className="settings-panel"><h2>OpenRouter monthly allowance</h2><p>Set your BYOK allowance for the month. Spend is fetched from OpenRouter; this limit is configured by you.</p><div className="settings-form"><Field label="Monthly allowance (USD)" hint="Zero disables the allowance card’s balance"><input type="number" min="0" step="0.01" value={draft.openrouterByokMonthlyAllowance} onChange={(e) => patch({ openrouterByokMonthlyAllowance: Number(e.target.value) })} /></Field></div></Panel>
+        <Field label="5-hour token limit" hint="Zero disables the estimate"><input type="number" min="0" value={draft.claude5hLimit} onChange={(e) => patch({ claude5hLimit: nonNeg(e.target.value, 0) })} /></Field>
+        <Field label="Weekly token limit" hint="Optional; leave empty to hide"><input type="number" min="0" value={draft.claudeWeeklyLimit ?? ''} onChange={(e) => patch({ claudeWeeklyLimit: e.target.value === '' ? null : nonNeg(e.target.value, 0) })} /></Field>
+      </div></Panel><Panel className="settings-panel"><h2>OpenRouter monthly allowance</h2><p>Set your BYOK allowance for the month. Spend is fetched from OpenRouter; this limit is configured by you.</p><div className="settings-form"><Field label="Monthly allowance (USD)" hint="Zero disables the allowance card’s balance"><input type="number" min="0" step="0.01" value={draft.openrouterByokMonthlyAllowance} onChange={(e) => patch({ openrouterByokMonthlyAllowance: nonNeg(e.target.value, 0) })} /></Field></div></Panel>
       <OpenRouterKeyPanel />
     </>}
     {tab === 'Data sources' && <>
@@ -85,7 +91,7 @@ function SettingsForm({ initial }: { initial: Settings }): React.ReactElement {
         ...(['input', 'output', 'cacheRead', 'cacheWrite'] as const).map((key) => ({ key, label: { input: 'Input', output: 'Output', cacheRead: 'Cache read', cacheWrite: 'Cache write' }[key], align: 'right' as const, render: (m: string) => draft.pricingOverrides[m][key] !== undefined ? priceLabel(draft.pricingOverrides[m][key]!) : 'Catalog' })),
         { key: 'remove', label: '', render: (m: string) => <button className="icon-btn" aria-label={`Remove ${m} override`} onClick={() => { const next = { ...draft.pricingOverrides }; delete next[m]; patch({ pricingOverrides: next }) }}><Trash2 size={14} /></button> }
       ]} /><div className="settings-form mt-6"><Field label="Exact model ID"><input value={newPrice.model} placeholder="e.g. claude-sonnet-4-5" onChange={(e) => setNewPrice((p) => ({ ...p, model: e.target.value }))} /></Field>{(['input', 'output', 'cacheRead', 'cacheWrite'] as const).map((key) => <Field key={key} label={{ input: 'Input', output: 'Output', cacheRead: 'Cache read (optional)', cacheWrite: 'Cache write (optional)' }[key]}><input type="number" min="0" step="0.01" value={newPrice[key]} placeholder="USD per 1M tokens" onChange={(e) => setNewPrice((p) => ({ ...p, [key]: e.target.value }))} /></Field>)}</div>{priceError && <p role="alert" className="mt-4" style={{ color: 'var(--bad)' }}>{priceError}</p>}<div className="mt-4"><Btn onClick={addPrice}><Plus size={14} />Add override to draft</Btn></div></Panel>
-      <Panel className="settings-panel"><h2>Model price catalog</h2><p>USD per million tokens at standard text rates. OpenAI and Gemini sources checked Oct 13, 2026; announced Google price changes apply on their effective dates. Estimates use current API-equivalent prices, including for historical usage. Long-context, tool, cache-storage and service-tier charges can differ. Models without a verified rate remain unpriced.</p><Field label={`Search ${catalog.length} catalog entries`}><input value={priceSearch} placeholder="GPT, Gemini, Claude…" onChange={e => setPriceSearch(e.target.value)} /></Field>{catalogError ? <p role="alert">{catalogError}</p> : <Table rows={filteredCatalog} empty="No matching models." columns={[
+      <Panel className="settings-panel"><h2>Model price catalog</h2><p>USD per million tokens at standard text rates. OpenAI and Gemini sources checked Oct 13, 2026; announced Google price changes apply on their effective dates. Estimates use current API-equivalent prices, including for historical usage. Long-context, tool, cache-storage and service-tier charges can differ. Models without a verified rate remain unpriced.</p><Field label={`Search ${catalog.length} catalog entries`}><input value={priceSearch} placeholder="GPT, Gemini, Claude…" onChange={e => setPriceSearch(e.target.value)} /></Field>{catalogError ? <div className="flex items-center gap-3 mt-4"><p role="alert" style={{ color: 'var(--bad)' }}>{catalogError}</p><Btn onClick={() => setCatalogAttempt(n => n + 1)}>Retry</Btn></div> : <Table rows={filteredCatalog} empty="No matching models." columns={[
         { key: 'name', label: 'Model', render: (c: PriceCatalogEntry) => <div className="price-model"><strong>{c.label}</strong>{c.note && <small>{c.note}</small>}{c.sourceUrl ? <button type="button" className="price-source" disabled={!!busy} onClick={() => void runAction('pricing-source', () => api().openPriceSource(c.sourceUrl!))}>Official source · {c.verifiedAt}</button> : <small>{c.price ? 'App estimate · not verified in this release' : 'Unknown rate'}</small>}</div> },
         { key: 'in', label: 'Input / 1M', align: 'right', render: (c: PriceCatalogEntry) => priceLabel(c.price?.input) },
         { key: 'out', label: 'Output / 1M', align: 'right', render: (c: PriceCatalogEntry) => priceLabel(c.price?.output) },
@@ -93,7 +99,7 @@ function SettingsForm({ initial }: { initial: Settings }): React.ReactElement {
         { key: 'write', label: 'Cache write est. / 1M', align: 'right', render: (c: PriceCatalogEntry) => priceLabel(c.price?.cacheWrite) }
       ]} />}</Panel>
     </>}
-    <div className="save-bar"><span className="flex items-center gap-2">{dirty ? 'Unsaved changes · save before leaving this page' : <><Check size={14} />All changes saved</>}</span><Btn disabled={!dirty || !!busy} onClick={() => setDraft(initial)}>Discard changes</Btn><Btn disabled={!dirty || !!busy} variant="primary" onClick={save}><Save size={14} />{busy === 'save' ? 'Saving…' : 'Save changes'}</Btn></div>
+    <div className={`save-bar${dirty ? ' save-bar-dirty' : ''}`}><span className="flex items-center gap-2">{dirty ? 'Unsaved changes · save before leaving this page' : <><Check size={14} />All changes saved</>}</span><Btn disabled={!dirty || !!busy} onClick={() => setDraft(initial)}>Discard changes</Btn><Btn disabled={!dirty || !!busy} variant="primary" onClick={save}><Save size={14} />{busy === 'save' ? 'Saving…' : 'Save changes'}</Btn></div>
   </div>
 }
 
